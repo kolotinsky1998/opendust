@@ -1,0 +1,563 @@
+"""Statistical objective and lightweight noisy Bayesian optimization tools."""
+
+from __future__ import annotations
+
+import csv
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from scipy import linalg, optimize, special, stats
+
+REQUIRED_EXPERIMENT_COLUMNS = (
+    "particle_id",
+    "x_m",
+    "y_m",
+    "z_m",
+    "F_tangential_N",
+    "F_normal_N",
+    "F_tangential_sigma_N",
+    "F_normal_sigma_N",
+)
+
+
+@dataclass(frozen=True)
+class ExperimentalForces:
+    particle_ids: np.ndarray
+    positions_m: np.ndarray
+    tangential_force_N: np.ndarray
+    normal_force_N: np.ndarray
+    tangential_sigma_N: np.ndarray
+    normal_sigma_N: np.ndarray
+
+    @property
+    def radii_m(self) -> np.ndarray:
+        return np.linalg.norm(self.positions_m[:, :2], axis=1)
+
+    @property
+    def radial_directions(self) -> np.ndarray:
+        radii = self.radii_m
+        if np.any(radii <= 0.0):
+            raise ValueError("all experimental particles must have nonzero radius")
+        return self.positions_m[:, :2] / radii[:, None]
+
+    @property
+    def tangential_directions(self) -> np.ndarray:
+        radial = self.radial_directions
+        return np.column_stack((-radial[:, 1], radial[:, 0]))
+
+
+@dataclass(frozen=True)
+class ObjectiveResult:
+    value: float
+    variance: float
+    tangential_component: float
+    normal_component: float
+    radial_gradient_V_m2: float
+    radial_gradient_std_V_m2: float
+    block_length: int
+    bootstrap_replicates: int
+    force_rows: tuple[dict[str, float | int], ...]
+
+
+def load_experimental_forces(path: Path) -> ExperimentalForces:
+    rows: list[dict[str, str]] = []
+    with path.open(newline="", encoding="utf-8-sig") as stream:
+        reader = csv.DictReader(stream)
+        missing = set(REQUIRED_EXPERIMENT_COLUMNS) - set(reader.fieldnames or ())
+        if missing:
+            raise ValueError(
+                f"experimental force CSV is missing columns: {sorted(missing)}; "
+                "use experiment2_marker13_mean_rotation_frame.csv, not rotation_summary.csv"
+            )
+        rows.extend(reader)
+    if not rows:
+        raise ValueError("experimental force CSV contains no particles")
+    rows.sort(key=lambda row: float(row["z_m"]))
+    identifiers = np.asarray([int(row["particle_id"]) for row in rows], dtype=np.int64)
+    if len(np.unique(identifiers)) != len(identifiers):
+        raise ValueError("experimental particle_id values must be unique")
+    positions = np.asarray(
+        [[float(row[name]) for name in ("x_m", "y_m", "z_m")] for row in rows],
+        dtype=np.float64,
+    )
+    values = {
+        name: np.asarray([float(row[name]) for row in rows], dtype=np.float64)
+        for name in REQUIRED_EXPERIMENT_COLUMNS[4:]
+    }
+    if not all(np.all(np.isfinite(value)) for value in (positions, *values.values())):
+        raise ValueError("experimental force data must be finite")
+    if np.any(values["F_tangential_sigma_N"] <= 0.0) or np.any(
+        values["F_normal_sigma_N"] <= 0.0
+    ):
+        raise ValueError("experimental 1-sigma uncertainties must be positive")
+    result = ExperimentalForces(
+        identifiers,
+        positions,
+        values["F_tangential_N"],
+        values["F_normal_N"],
+        values["F_tangential_sigma_N"],
+        values["F_normal_sigma_N"],
+    )
+    _ = result.radial_directions
+    return result
+
+
+def project_xy_forces(
+    force_history_N: np.ndarray, experiment: ExperimentalForces
+) -> tuple[np.ndarray, np.ndarray]:
+    force = np.asarray(force_history_N, dtype=np.float64)
+    if force.ndim != 3 or force.shape[1:] != (len(experiment.particle_ids), 3):
+        raise ValueError("force history must have shape (samples, particles, 3)")
+    xy = force[:, :, :2]
+    radial = np.einsum("tij,ij->ti", xy, experiment.radial_directions)
+    tangential = np.einsum("tij,ij->ti", xy, experiment.tangential_directions)
+    return tangential, radial
+
+
+def _integrated_time_samples(values: np.ndarray) -> float:
+    series = np.asarray(values, dtype=np.float64)
+    series = series - np.mean(series)
+    n = len(series)
+    variance = float(series @ series)
+    if n < 4 or variance <= np.finfo(float).tiny:
+        return 0.5
+    correlation = np.correlate(series, series, mode="full")[n - 1 :] / variance
+    total = 0.5
+    for lag in range(1, min(n // 2, 4096)):
+        if correlation[lag] <= 0.0:
+            break
+        total += float(correlation[lag])
+    return max(0.5, total)
+
+
+def choose_block_length(*histories: np.ndarray) -> int:
+    n = min(np.asarray(history).shape[0] for history in histories)
+    maximum_tau = 0.5
+    for history in histories:
+        values = np.asarray(history, dtype=np.float64).reshape(n, -1)
+        for column in range(values.shape[1]):
+            maximum_tau = max(maximum_tau, _integrated_time_samples(values[:, column]))
+    return min(max(1, math.ceil(2.0 * maximum_tau)), max(1, n // 4))
+
+
+def moving_block_indices(
+    sample_count: int, block_length: int, replicates: int, rng: np.random.Generator
+) -> np.ndarray:
+    if sample_count <= 0 or block_length <= 0 or replicates <= 0:
+        raise ValueError("bootstrap dimensions must be positive")
+    blocks = math.ceil(sample_count / block_length)
+    starts = rng.integers(0, sample_count, size=(replicates, blocks))
+    offsets = np.arange(block_length)
+    return ((starts[:, :, None] + offsets) % sample_count).reshape(replicates, -1)[
+        :, :sample_count
+    ]
+
+
+def fit_radial_gradient(
+    simulated_normal_N: np.ndarray,
+    mean_charge_C: np.ndarray,
+    radii_m: np.ndarray,
+    experimental_normal_N: np.ndarray,
+    experimental_variance_N2: np.ndarray,
+    simulated_normal_variance_N2: np.ndarray,
+    charge_variance_C2: np.ndarray,
+    force_charge_covariance_NC: np.ndarray,
+    *,
+    iterations: int = 20,
+) -> tuple[float, np.ndarray]:
+    simulated = np.asarray(simulated_normal_N, dtype=np.float64)
+    charge = np.asarray(mean_charge_C, dtype=np.float64)
+    radii = np.asarray(radii_m, dtype=np.float64)
+    target = np.asarray(experimental_normal_N, dtype=np.float64)
+    base_variance = np.asarray(experimental_variance_N2, dtype=np.float64) + np.asarray(
+        simulated_normal_variance_N2, dtype=np.float64
+    )
+    charge_variance = np.asarray(charge_variance_C2, dtype=np.float64)
+    covariance = np.asarray(force_charge_covariance_NC, dtype=np.float64)
+    design = charge * radii
+    floor = max(float(np.max(base_variance)) * 1.0e-12, np.finfo(float).tiny)
+    variance = np.maximum(base_variance, floor)
+    gradient = 0.0
+    for _ in range(iterations):
+        weights = 1.0 / variance
+        denominator = float(np.sum(weights * design**2))
+        if denominator <= np.finfo(float).tiny:
+            raise ValueError("radial-field gradient is undefined for zero Q*r")
+        updated = float(np.sum(weights * design * (target - simulated)) / denominator)
+        variance = np.maximum(
+            base_variance
+            + (updated * radii) ** 2 * charge_variance
+            + 2.0 * updated * radii * covariance,
+            floor,
+        )
+        if math.isclose(updated, gradient, rel_tol=1.0e-10, abs_tol=1.0e-12):
+            gradient = updated
+            break
+        gradient = updated
+    return gradient, variance
+
+
+def evaluate_force_objective(
+    force_history_N: np.ndarray,
+    charge_history_C: np.ndarray,
+    experiment: ExperimentalForces,
+    *,
+    bootstrap_replicates: int = 1000,
+    seed: int = 0,
+) -> ObjectiveResult:
+    force = np.asarray(force_history_N, dtype=np.float64)
+    charge = np.asarray(charge_history_C, dtype=np.float64)
+    if charge.shape != force.shape[:2]:
+        raise ValueError("charge history must match force samples and particles")
+    tangential, normal = project_xy_forces(force, experiment)
+    block_length = choose_block_length(tangential, normal, charge)
+    rng = np.random.default_rng(seed)
+    indices = moving_block_indices(len(force), block_length, bootstrap_replicates, rng)
+    tangential_boot = np.mean(tangential[indices], axis=1)
+    normal_boot = np.mean(normal[indices], axis=1)
+    charge_boot = np.mean(charge[indices], axis=1)
+    tangential_mean = np.mean(tangential, axis=0)
+    normal_mean = np.mean(normal, axis=0)
+    charge_mean = np.mean(charge, axis=0)
+    tangential_variance = np.var(tangential_boot, axis=0, ddof=1)
+    normal_variance = np.var(normal_boot, axis=0, ddof=1)
+    charge_variance = np.var(charge_boot, axis=0, ddof=1)
+    force_charge_covariance = np.asarray(
+        [
+            np.cov(normal_boot[:, i], charge_boot[:, i], ddof=1)[0, 1]
+            for i in range(charge.shape[1])
+        ]
+    )
+    gradient, corrected_variance = fit_radial_gradient(
+        normal_mean,
+        charge_mean,
+        experiment.radii_m,
+        experiment.normal_force_N,
+        experiment.normal_sigma_N**2,
+        normal_variance,
+        charge_variance,
+        force_charge_covariance,
+    )
+    tangential_denominator = np.maximum(
+        tangential_variance + experiment.tangential_sigma_N**2,
+        np.finfo(float).tiny,
+    )
+    corrected_normal = normal_mean + charge_mean * gradient * experiment.radii_m
+    tangential_component = 0.5 * float(
+        np.mean(
+            (tangential_mean - experiment.tangential_force_N) ** 2
+            / tangential_denominator
+        )
+    )
+    normal_component = 0.5 * float(
+        np.mean(
+            (corrected_normal - experiment.normal_force_N) ** 2 / corrected_variance
+        )
+    )
+
+    # A shared radial perturbation correlates the two experimental force
+    # components for each particle, exactly as in the trajectory analysis.
+    experimental_standard = rng.normal(size=(bootstrap_replicates, charge.shape[1]))
+    experimental_tangential = (
+        experiment.tangential_force_N
+        + experimental_standard * experiment.tangential_sigma_N
+    )
+    experimental_normal = (
+        experiment.normal_force_N + experimental_standard * experiment.normal_sigma_N
+    )
+    objectives = np.empty(bootstrap_replicates)
+    gradients = np.empty(bootstrap_replicates)
+    for index in range(bootstrap_replicates):
+        replicate_gradient, replicate_normal_variance = fit_radial_gradient(
+            normal_boot[index],
+            charge_boot[index],
+            experiment.radii_m,
+            experimental_normal[index],
+            experiment.normal_sigma_N**2,
+            normal_variance,
+            charge_variance,
+            force_charge_covariance,
+        )
+        gradients[index] = replicate_gradient
+        jt = 0.5 * np.mean(
+            (tangential_boot[index] - experimental_tangential[index]) ** 2
+            / tangential_denominator
+        )
+        corrected = (
+            normal_boot[index]
+            + charge_boot[index] * replicate_gradient * experiment.radii_m
+        )
+        jr = 0.5 * np.mean(
+            (corrected - experimental_normal[index]) ** 2 / replicate_normal_variance
+        )
+        objectives[index] = jt + jr
+    objective = tangential_component + normal_component
+    objective_variance = max(float(np.var(objectives, ddof=1)), 1.0e-12)
+    rows = []
+    for i, particle_id in enumerate(experiment.particle_ids):
+        rows.append(
+            {
+                "particle_id": int(particle_id),
+                "radius_m": float(experiment.radii_m[i]),
+                "experimental_tangential_N": float(experiment.tangential_force_N[i]),
+                "experimental_tangential_sigma_N": float(
+                    experiment.tangential_sigma_N[i]
+                ),
+                "simulated_tangential_N": float(tangential_mean[i]),
+                "simulated_tangential_sem_N": float(math.sqrt(tangential_variance[i])),
+                "simulated_tangential_ci95_low_N": float(
+                    tangential_mean[i] - 1.96 * math.sqrt(tangential_variance[i])
+                ),
+                "simulated_tangential_ci95_high_N": float(
+                    tangential_mean[i] + 1.96 * math.sqrt(tangential_variance[i])
+                ),
+                "experimental_normal_N": float(experiment.normal_force_N[i]),
+                "experimental_normal_sigma_N": float(experiment.normal_sigma_N[i]),
+                "simulated_normal_N": float(normal_mean[i]),
+                "simulated_normal_sem_N": float(math.sqrt(normal_variance[i])),
+                "radial_field_force_N": float(
+                    charge_mean[i] * gradient * experiment.radii_m[i]
+                ),
+                "corrected_normal_N": float(corrected_normal[i]),
+                "corrected_normal_sem_N": float(math.sqrt(corrected_variance[i])),
+                "corrected_normal_ci95_low_N": float(
+                    corrected_normal[i] - 1.96 * math.sqrt(corrected_variance[i])
+                ),
+                "corrected_normal_ci95_high_N": float(
+                    corrected_normal[i] + 1.96 * math.sqrt(corrected_variance[i])
+                ),
+                "mean_charge_C": float(charge_mean[i]),
+                "charge_sem_C": float(math.sqrt(charge_variance[i])),
+                "charge_ci95_low_C": float(
+                    charge_mean[i] - 1.96 * math.sqrt(charge_variance[i])
+                ),
+                "charge_ci95_high_C": float(
+                    charge_mean[i] + 1.96 * math.sqrt(charge_variance[i])
+                ),
+            }
+        )
+    return ObjectiveResult(
+        objective,
+        objective_variance,
+        tangential_component,
+        normal_component,
+        gradient,
+        float(np.std(gradients, ddof=1)),
+        block_length,
+        bootstrap_replicates,
+        tuple(rows),
+    )
+
+
+def matern52_kernel(
+    left: np.ndarray, right: np.ndarray, amplitude: float, length_scales: np.ndarray
+) -> np.ndarray:
+    delta = (left[:, None, :] - right[None, :, :]) / length_scales
+    distance = np.sqrt(np.sum(delta**2, axis=2))
+    root5_distance = math.sqrt(5.0) * distance
+    return (
+        amplitude**2
+        * (1.0 + root5_distance + 5.0 * distance**2 / 3.0)
+        * np.exp(-root5_distance)
+    )
+
+
+class HeteroscedasticGP:
+    """Small Matérn-5/2 GP with known, point-dependent observation noise."""
+
+    def __init__(self) -> None:
+        self.x: np.ndarray | None = None
+        self.y_mean = 0.0
+        self.y_scale = 1.0
+        self.amplitude = 1.0
+        self.length_scales = np.ones(2)
+        self._cholesky: np.ndarray | None = None
+        self._alpha: np.ndarray | None = None
+
+    def fit(
+        self, x: np.ndarray, y: np.ndarray, noise_variance: np.ndarray
+    ) -> HeteroscedasticGP:
+        x = np.asarray(x, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64)
+        noise = np.asarray(noise_variance, dtype=np.float64)
+        if (
+            x.ndim != 2
+            or x.shape[1] != 2
+            or y.shape != (len(x),)
+            or noise.shape != y.shape
+        ):
+            raise ValueError("GP inputs must be (n,2), (n,), and (n,)")
+        if np.any(noise <= 0.0):
+            raise ValueError("GP observation variances must be positive")
+        self.x = x
+        self.y_mean = float(np.mean(y))
+        self.y_scale = max(float(np.std(y)), abs(self.y_mean) * 0.05, 1.0e-9)
+        normalized_y = (y - self.y_mean) / self.y_scale
+        normalized_noise = noise / self.y_scale**2
+
+        def factor(parameters: np.ndarray):
+            amplitude = math.exp(float(parameters[0]))
+            scales = np.exp(parameters[1:])
+            covariance = matern52_kernel(x, x, amplitude, scales)
+            covariance.flat[:: len(x) + 1] += normalized_noise + 1.0e-9
+            chol = linalg.cholesky(covariance, lower=True, check_finite=False)
+            alpha = linalg.cho_solve((chol, True), normalized_y, check_finite=False)
+            return chol, alpha
+
+        def likelihood(parameters: np.ndarray) -> float:
+            try:
+                chol, alpha = factor(parameters)
+            except linalg.LinAlgError:
+                return 1.0e100
+            value = 0.5 * float(normalized_y @ alpha)
+            value += float(np.sum(np.log(np.diag(chol))))
+            value += 0.5 * len(x) * math.log(2.0 * math.pi)
+            # Weak MAP regularization stabilizes the first few evaluations.
+            value += 0.5 * float(np.sum((parameters[1:] - math.log(0.3)) ** 2 / 1.5**2))
+            return value
+
+        initial = np.log(np.asarray([1.0, 0.3, 0.3]))
+        result = optimize.minimize(
+            likelihood,
+            initial,
+            method="L-BFGS-B",
+            bounds=((math.log(0.01), math.log(100.0)),)
+            + ((math.log(0.03), math.log(3.0)),) * 2,
+        )
+        parameters = (
+            result.x if result.success and np.all(np.isfinite(result.x)) else initial
+        )
+        self.amplitude = math.exp(float(parameters[0]))
+        self.length_scales = np.exp(parameters[1:])
+        self._cholesky, self._alpha = factor(parameters)
+        return self
+
+    def predict(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if self.x is None or self._cholesky is None or self._alpha is None:
+            raise RuntimeError("fit the GP before prediction")
+        query = np.asarray(x, dtype=np.float64)
+        cross = matern52_kernel(self.x, query, self.amplitude, self.length_scales)
+        mean = cross.T @ self._alpha
+        solved = linalg.solve_triangular(
+            self._cholesky, cross, lower=True, check_finite=False
+        )
+        variance = np.maximum(self.amplitude**2 - np.sum(solved**2, axis=0), 1.0e-12)
+        return self.y_mean + self.y_scale * mean, self.y_scale**2 * variance
+
+
+def normal_expected_improvement(
+    mean: np.ndarray, variance: np.ndarray, incumbent: float
+) -> np.ndarray:
+    sigma = np.sqrt(np.maximum(variance, np.finfo(float).tiny))
+    improvement = incumbent - mean
+    z = improvement / sigma
+    return improvement * special.ndtr(z) + sigma * np.exp(-0.5 * z**2) / math.sqrt(
+        2.0 * math.pi
+    )
+
+
+def propose_noisy_expected_improvement(
+    gp: HeteroscedasticGP,
+    incumbent: float,
+    *,
+    seed: int,
+    candidate_count: int = 4096,
+    fantasies: int = 512,
+) -> tuple[np.ndarray, float, float]:
+    if candidate_count < 16 or fantasies < 8:
+        raise ValueError("NEI candidate and fantasy counts are too small")
+    sampler = stats.qmc.Sobol(d=2, scramble=True, seed=seed)
+    power = math.ceil(math.log2(candidate_count))
+    candidates = sampler.random_base2(power)[:candidate_count]
+    mean, variance = gp.predict(candidates)
+    rng = np.random.default_rng(seed + 17)
+    if gp.x is None:
+        raise RuntimeError("fit the GP before proposing a point")
+    observed_mean, observed_variance = gp.predict(gp.x)
+    incumbent_samples = np.min(
+        observed_mean[:, None]
+        + np.sqrt(observed_variance)[:, None]
+        * rng.normal(size=(len(observed_mean), fantasies)),
+        axis=0,
+    )
+    samples = mean[:, None] + np.sqrt(variance)[:, None] * rng.normal(
+        size=(len(candidates), fantasies)
+    )
+    acquisition = np.mean(np.maximum(incumbent_samples[None, :] - samples, 0.0), axis=1)
+    top = np.argsort(acquisition)[-16:]
+    local_standard = rng.normal(size=fantasies)
+
+    def negative_ei(point: np.ndarray) -> float:
+        local_mean, local_variance = gp.predict(np.asarray(point)[None, :])
+        local_samples = local_mean[0] + math.sqrt(local_variance[0]) * local_standard
+        return -float(np.mean(np.maximum(incumbent_samples - local_samples, 0.0)))
+
+    best_point = candidates[int(np.argmax(acquisition))]
+    best_value = float(np.max(acquisition))
+    for index in top:
+        result = optimize.minimize(
+            negative_ei,
+            candidates[index],
+            method="L-BFGS-B",
+            bounds=((0.0, 1.0), (0.0, 1.0)),
+        )
+        if result.success:
+            value = -float(result.fun)
+            if value > best_value:
+                best_point = np.asarray(result.x)
+                best_value = value
+    selected_mean, selected_variance = gp.predict(best_point[None, :])
+    selected_samples = selected_mean[0] + math.sqrt(selected_variance[0]) * rng.normal(
+        size=fantasies
+    )
+    probability = float(np.mean(selected_samples < 0.99 * incumbent_samples))
+    return best_point, best_value, probability
+
+
+def scale_parameters(
+    electron_temperature_eV: float,
+    density_m3: float,
+    temperature_bounds_eV: tuple[float, float],
+    density_bounds_m3: tuple[float, float],
+) -> np.ndarray:
+    lower_t, upper_t = temperature_bounds_eV
+    lower_n, upper_n = map(math.log10, density_bounds_m3)
+    return np.asarray(
+        [
+            (electron_temperature_eV - lower_t) / (upper_t - lower_t),
+            (math.log10(density_m3) - lower_n) / (upper_n - lower_n),
+        ]
+    )
+
+
+def unscale_parameters(
+    point: np.ndarray,
+    temperature_bounds_eV: tuple[float, float],
+    density_bounds_m3: tuple[float, float],
+) -> tuple[float, float]:
+    point = np.clip(np.asarray(point, dtype=np.float64), 0.0, 1.0)
+    lower_t, upper_t = temperature_bounds_eV
+    lower_n, upper_n = map(math.log10, density_bounds_m3)
+    return (
+        float(lower_t + point[0] * (upper_t - lower_t)),
+        float(10.0 ** (lower_n + point[1] * (upper_n - lower_n))),
+    )
+
+
+__all__ = [
+    "ExperimentalForces",
+    "HeteroscedasticGP",
+    "ObjectiveResult",
+    "choose_block_length",
+    "evaluate_force_objective",
+    "fit_radial_gradient",
+    "load_experimental_forces",
+    "moving_block_indices",
+    "normal_expected_improvement",
+    "project_xy_forces",
+    "propose_noisy_expected_improvement",
+    "scale_parameters",
+    "unscale_parameters",
+]

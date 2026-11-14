@@ -111,6 +111,7 @@ class QuadraticElectricFieldSI:
     z_min_m: float | None = None
     z_max_m: float | None = None
     enforce_presheath_constraints: bool = True
+    minimum_vertex_z_m: float | None = None
 
     def __post_init__(self) -> None:
         values = (self.E0_V_m, self.alpha_V_m2, self.beta_V_m3)
@@ -123,6 +124,17 @@ class QuadraticElectricFieldSI:
                 raise ValueError("electric-field bounds must be finite")
             if self.z_min_m >= self.z_max_m:
                 raise ValueError("z_min_m must be smaller than z_max_m")
+        if self.minimum_vertex_z_m is not None:
+            if not math.isfinite(self.minimum_vertex_z_m):
+                raise ValueError("minimum_vertex_z_m must be finite")
+            if self.z_min_m is None:
+                raise ValueError(
+                    "minimum_vertex_z_m requires explicit electric-field bounds"
+                )
+            if not self.z_min_m < self.minimum_vertex_z_m < self.z_max_m:
+                raise ValueError(
+                    "minimum_vertex_z_m must lie inside the active interval"
+                )
 
     def value_V_m(self, z_m: float) -> float:
         z = z_m
@@ -150,10 +162,17 @@ class QuadraticElectricFieldSI:
             return
         vertex = -self.alpha_V_m2 / (2.0 * beta)
         midpoint = 0.5 * (z_min + z_max)
+        minimum_vertex = (
+            midpoint
+            if self.minimum_vertex_z_m is None
+            else self.minimum_vertex_z_m
+        )
         if vertex <= z_min:
             raise ValueError("quadratic-field maximum must follow the acceleration boundary")
-        if vertex <= midpoint:
-            raise ValueError("quadratic-field maximum must lie after the active-interval midpoint")
+        if vertex <= minimum_vertex:
+            raise ValueError(
+                "quadratic-field maximum must lie after the configured vertex bound"
+            )
         if vertex >= z_max:
             raise ValueError("quadratic-field maximum must lie inside the active interval")
         if self.value_V_m(z_max) <= self.value_V_m(z_min):

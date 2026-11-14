@@ -70,6 +70,7 @@ class PaperElectricField:
         *,
         z_min_m: float | None = None,
         z_max_m: float | None = None,
+        minimum_vertex_z_m: float | None = None,
         enforce_presheath_constraints: bool = True,
     ) -> QuadraticElectricFieldSI:
         """Convert ``E_paper(z_paper)`` to the opposite OpenDust coordinate."""
@@ -83,6 +84,7 @@ class PaperElectricField:
             beta_V_m3=-beta,
             z_min_m=z_min_m,
             z_max_m=z_max_m,
+            minimum_vertex_z_m=minimum_vertex_z_m,
             enforce_presheath_constraints=enforce_presheath_constraints,
         )
 
@@ -275,6 +277,7 @@ def fit_required_field_constrained(
     *,
     active_z_min_m: float,
     active_z_max_m: float,
+    minimum_vertex_z_m: float | None = None,
 ) -> ConstrainedFieldFit:
     """Fit a field inside the strict presheath-admissible coefficient region."""
     if not active_z_min_m < active_z_max_m:
@@ -326,7 +329,12 @@ def fit_required_field_constrained(
     interval = active_z_max_m - active_z_min_m
     margin_m = max(1.0e-12, 1.0e-6 * interval)
     midpoint_m = 0.5 * (active_z_min_m + active_z_max_m)
-    vertex_sim_lower_m = midpoint_m + margin_m
+    requested_vertex_min_m = (
+        midpoint_m if minimum_vertex_z_m is None else minimum_vertex_z_m
+    )
+    if not active_z_min_m < requested_vertex_min_m < active_z_max_m:
+        raise ValueError("minimum_vertex_z_m must lie inside the active interval")
+    vertex_sim_lower_m = requested_vertex_min_m + margin_m
     vertex_sim_upper_m = active_z_max_m - margin_m
     half_height_mm = 0.5 * height_m * 1.0e3
     vertex_paper_lower_mm = half_height_mm - vertex_sim_upper_m * 1.0e3
@@ -382,6 +390,7 @@ def fit_required_field_constrained(
                 height_m,
                 z_min_m=active_z_min_m,
                 z_max_m=active_z_max_m,
+                minimum_vertex_z_m=minimum_vertex_z_m,
             ).validate_for_domain(height_m, lowest_dust_z_m=active_z_min_m)
         except ValueError as error:
             valid_solution = False
@@ -392,6 +401,7 @@ def fit_required_field_constrained(
         height_m,
         z_min_m=active_z_min_m,
         z_max_m=active_z_max_m,
+        minimum_vertex_z_m=minimum_vertex_z_m,
     ).validate_for_domain(height_m, lowest_dust_z_m=active_z_min_m)
     raw_values = np.asarray(
         [
@@ -490,7 +500,22 @@ def summarize_production_result(
 
 
 def artifact_fingerprint(payload: Mapping[str, Any]) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    def compatible(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {
+                key: compatible(item)
+                for key, item in value.items()
+                if not (key == "minimum_vertex_z_m" and item is None)
+            }
+        if isinstance(value, (list, tuple)):
+            return [compatible(item) for item in value]
+        return value
+
+    # The optional custom vertex bound was added after the original artifact
+    # format.  Omitting its default preserves fingerprints of old grid runs.
+    encoded = json.dumps(
+        compatible(payload), sort_keys=True, separators=(",", ":"), default=str
+    )
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
 
 

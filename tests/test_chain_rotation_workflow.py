@@ -65,6 +65,34 @@ def test_constant_field_roundtrips_to_mach_half():
         assert mach == pytest.approx(0.5, rel=1e-12)
 
 
+def test_preparation_timestep_is_strictly_safe_at_collision_boundary():
+    value = config()
+    case = workflow.cases(value)[3]
+    geometry = workflow.build_geometry(value, case)
+    field = workflow.QuadraticElectricFieldSI(
+        E0_V_m=workflow.constant_field_for_mach(value, case),
+        z_min_m=float(geometry.simulation_positions_m[0, 2]),
+        z_max_m=float(geometry.simulation_positions_m[-1, 2]),
+    )
+    plasma = workflow.ArgonPresheathPlasmaSI(
+        neutral_temperature_K=value.neutral_temperature_K,
+        electron_temperature_K=case.electron_temperature_K,
+        reference_density_m3=case.reference_density_m3,
+        pressure_Pa=value.pressure_Pa,
+        inlet_mach=value.initial_mach,
+        ion_mass_kg=value.ion_mass_kg,
+        electric_field=field,
+    )
+    speed_limit = workflow.presheath_preparation_speed_limit_m_s(plasma)
+    collision = workflow.ArgonNullCollisionModel(
+        plasma, maximum_relative_speed_m_s=speed_limit
+    )
+    recommendation = workflow.recommend_main_timestep(
+        plasma, collision_model=collision
+    )
+    collision.validate_timestep(recommendation.recommended_dt_s)
+
+
 def test_particle_count_policy_and_superion_resolution():
     value = config()
     selected = workflow.cases(value)

@@ -43,9 +43,14 @@ def collision_timestep_limit_s(
         probability = min(
             maximum_candidate_probability, model.maximum_candidate_probability
         )
+        exact_limit = -math.log1p(-probability) / model.maximum_frequency_s
         return (
             model.maximum_frequency_s,
-            -math.log1p(-probability) / model.maximum_frequency_s,
+            # Validation evaluates the inverse expression with expm1.  Moving
+            # one representable float below the analytic boundary prevents a
+            # roundoff-only probability such as 0.10000000000000002 from
+            # being rejected against the configured 0.1 limit.
+            math.nextafter(exact_limit, 0.0),
         )
     return None, None
 

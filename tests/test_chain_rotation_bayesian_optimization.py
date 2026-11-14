@@ -1,0 +1,222 @@
+import importlib.util
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE_DIR = REPO_ROOT / "examples" / "ChainRotationBayesianOptimization"
+
+
+def load_module(name, filename):
+    spec = importlib.util.spec_from_file_location(name, EXAMPLE_DIR / filename)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+if str(EXAMPLE_DIR) not in sys.path:
+    sys.path.insert(0, str(EXAMPLE_DIR))
+bo = load_module("chain_rotation_bo_statistics", "bayesian_optimization.py")
+simulation = load_module("chain_rotation_bo_simulation", "simulation.py")
+
+
+def config():
+    return simulation.load_config(EXAMPLE_DIR / "optimization_config.json")
+
+
+def initial_case(value=None):
+    value = config() if value is None else value
+    return simulation.evaluation_case(
+        value, 0, value.initial_temperature_eV, value.initial_density_m3
+    )
+
+
+def test_configuration_has_requested_two_iteration_levels_and_fixed_particle_count():
+    value = config()
+    assert value.inner_iterations == 6
+    assert value.max_evaluations == 64
+    assert value.particle_count == 2**17
+    assert value.temperature_bounds_eV == (3.0, 6.0)
+    assert value.density_bounds_m3 == (5.0e13, 2.0e15)
+    assert value.initial_temperature_eV == 5.0
+    assert value.initial_density_m3 == 1.0e14
+
+
+def test_expanded_geometry_has_exact_buffers_without_eight_debye_minimum():
+    value = config()
+    geometry = simulation.build_geometry(value, initial_case(value))
+    lam = geometry.screening_length_m
+    assert geometry.height_m == pytest.approx(geometry.chain_span_m + 0.002 + 3.0 * lam)
+    assert geometry.quadratic_z_min_m == pytest.approx(-0.5 * geometry.height_m + lam)
+    assert geometry.quadratic_z_max_m == pytest.approx(
+        0.5 * geometry.height_m - 2.0 * lam
+    )
+    assert geometry.simulation_positions_m[
+        0, 2
+    ] - geometry.quadratic_z_min_m == pytest.approx(0.0005)
+    assert geometry.quadratic_z_max_m - geometry.simulation_positions_m[
+        -1, 2
+    ] == pytest.approx(0.0015)
+    assert geometry.chain_midpoint_z_m == pytest.approx(
+        np.mean(geometry.simulation_positions_m[[0, -1], 2])
+    )
+    maximum_radius = np.max(
+        np.linalg.norm(geometry.simulation_positions_m[:, :2], axis=1)
+    )
+    assert geometry.radius_m == pytest.approx(maximum_radius + 1.5 * lam)
+
+
+def test_constant_field_roundtrips_to_mach_half():
+    value = config()
+    case = initial_case(value)
+    field = simulation.constant_field_for_mach(value, case)
+    mach = simulation.article_drift_mach(
+        field,
+        pressure_Pa=value.pressure_Pa,
+        neutral_temperature_K=value.neutral_temperature_K,
+        electron_temperature_K=case.electron_temperature_K,
+        ion_mass_kg=value.ion_mass_kg,
+    )
+    assert mach == pytest.approx(0.5, rel=1.0e-12)
+
+
+def test_experiment_reader_requires_force_uncertainties(tmp_path):
+    invalid = tmp_path / "rotation_summary.csv"
+    invalid.write_text("particle_id,x_m,y_m,z_m\n1,1e-4,0,0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="not rotation_summary"):
+        bo.load_experimental_forces(invalid)
+    experiment = bo.load_experimental_forces(config().experimental_force_csv)
+    assert experiment.particle_ids.tolist() == list(range(1, 9))
+    assert np.all(experiment.tangential_sigma_N > 0.0)
+    assert np.all(experiment.normal_sigma_N > 0.0)
+
+
+def test_projection_uses_experimental_radial_and_positive_tangential_directions():
+    experiment = bo.load_experimental_forces(config().experimental_force_csv)
+    radial = experiment.radial_directions
+    tangent = experiment.tangential_directions
+    history = np.zeros((2, 8, 3))
+    history[:, :, :2] = 2.0 * radial + 3.0 * tangent
+    tangential, normal = bo.project_xy_forces(history, experiment)
+    np.testing.assert_allclose(tangential, 3.0)
+    np.testing.assert_allclose(normal, 2.0)
+
+
+def test_radial_gradient_and_correlated_bootstrap_include_charge_error():
+    experiment = bo.load_experimental_forces(config().experimental_force_csv)
+    rng = np.random.default_rng(441)
+    samples = 320
+    charge_mean = -1.4e-15 * np.linspace(0.9, 1.1, 8)
+    gradient = 8.0e6
+    charge = charge_mean + rng.normal(scale=2.0e-17, size=(samples, 8))
+    tangential = experiment.tangential_force_N + rng.normal(
+        scale=0.15 * experiment.tangential_sigma_N, size=(samples, 8)
+    )
+    normal = (
+        experiment.normal_force_N
+        - charge * gradient * experiment.radii_m
+        + rng.normal(scale=0.08 * experiment.normal_sigma_N, size=(samples, 8))
+    )
+    force = np.zeros((samples, 8, 3))
+    force[:, :, :2] = (
+        normal[:, :, None] * experiment.radial_directions
+        + tangential[:, :, None] * experiment.tangential_directions
+    )
+    result = bo.evaluate_force_objective(
+        force, charge, experiment, bootstrap_replicates=96, seed=99
+    )
+    assert result.radial_gradient_V_m2 == pytest.approx(gradient, rel=0.05)
+    assert result.radial_gradient_std_V_m2 > 0.0
+    assert result.variance > 0.0
+    assert result.block_length >= 1
+    assert len(result.force_rows) == 8
+
+
+def test_heteroscedastic_gp_and_noisy_ei_are_finite_and_bounded():
+    x = np.asarray([[0.0, 0.0], [0.4, 0.2], [0.7, 0.8], [1.0, 1.0]])
+    y = np.asarray([4.0, 1.5, 2.2, 5.0])
+    noise = np.asarray([0.01, 0.2, 0.03, 0.5])
+    gp = bo.HeteroscedasticGP().fit(x, y, noise)
+    mean, variance = gp.predict(np.asarray([[0.5, 0.4]]))
+    assert np.isfinite(mean[0])
+    assert variance[0] > 0.0
+    point, acquisition, probability = bo.propose_noisy_expected_improvement(
+        gp, min(y), seed=42, candidate_count=64, fantasies=16
+    )
+    assert np.all((0.0 <= point) & (point <= 1.0))
+    assert acquisition >= 0.0
+    assert 0.0 <= probability <= 1.0
+
+
+def test_parameter_transform_is_logarithmic_in_density_and_roundtrips():
+    value = config()
+    point = bo.scale_parameters(
+        5.0, 1.0e14, value.temperature_bounds_eV, value.density_bounds_m3
+    )
+    temperature, density = bo.unscale_parameters(
+        point, value.temperature_bounds_eV, value.density_bounds_m3
+    )
+    assert temperature == pytest.approx(5.0)
+    assert density == pytest.approx(1.0e14)
+
+
+def test_custom_vertex_bound_is_measured_from_chain_midpoint():
+    value = config()
+    case = initial_case(value)
+    geometry = simulation.build_geometry(value, case)
+    z = geometry.simulation_positions_m[:, 2]
+    active_midpoint = 0.5 * (geometry.quadratic_z_min_m + geometry.quadratic_z_max_m)
+    vertex = active_midpoint + 0.1e-3
+    beta = -2.0e8
+    field = simulation.QuadraticElectricFieldSI(
+        E0_V_m=5000.0,
+        alpha_V_m2=-2.0 * beta * vertex,
+        beta_V_m3=beta,
+        z_min_m=geometry.quadratic_z_min_m,
+        z_max_m=geometry.quadratic_z_max_m,
+        minimum_vertex_z_m=geometry.chain_midpoint_z_m,
+    )
+    field.validate_for_domain(geometry.height_m, lowest_dust_z_m=float(z[0]))
+    assert field.minimum_vertex_z_m == pytest.approx(geometry.chain_midpoint_z_m)
+    assert vertex > geometry.chain_midpoint_z_m
+
+
+def test_default_vertex_bound_preserves_old_artifact_fingerprint():
+    old = {"field": {"E0_V_m": 1000.0, "z_min_m": -1.0, "z_max_m": 1.0}}
+    new = {
+        "field": {
+            "E0_V_m": 1000.0,
+            "z_min_m": -1.0,
+            "z_max_m": 1.0,
+            "minimum_vertex_z_m": None,
+        }
+    }
+    assert simulation.artifact_fingerprint(old) == simulation.artifact_fingerprint(new)
+
+
+def test_slurm_is_single_rocky_three_day_gpu_job():
+    text = (EXAMPLE_DIR / "slurm_optimization.sh").read_text(encoding="utf-8")
+    assert "#SBATCH --partition=rocky" in text
+    assert "#SBATCH --account=proj_1827" in text
+    assert "#SBATCH --gres=gpu:1" in text
+    assert "#SBATCH --time=3-00:00:00" in text
+    assert "#SBATCH --array" not in text
+
+
+def test_postprocessing_declares_complete_png_pdf_report_set():
+    text = (EXAMPLE_DIR / "postprocess.py").read_text(encoding="utf-8")
+    for stem in (
+        "optimization_history",
+        "gp_posterior",
+        "best_force_comparison",
+        "best_normal_force_decomposition",
+        "best_inner_iterations",
+        "best_density_potential_maps",
+    ):
+        assert stem in text
+    assert 'f"{stem}.png"' in text
+    assert 'f"{stem}.pdf"' in text

@@ -1,0 +1,23 @@
+{
+  "cases": 7,
+  "completed_cases": [
+    "Te_3eV_n_1e14",
+    "Te_3eV_n_1e15",
+    "Te_3eV_n_1e16",
+    "Te_4eV_n_1e16",
+    "Te_5eV_n_1e14",
+    "Te_5eV_n_1e15",
+    "Te_5eV_n_1e16"
+  ],
+  "diagnostic_planes": [
+    "xz",
+    "yz"
+  ],
+  "iterations_per_case": 5,
+  "missing_cases": [
+    "Te_4eV_n_1e14",
+    "Te_4eV_n_1e15"
+  ],
+  "output_directory": "/Users/daniilkolotinsky/Desktop/ionwake/OpenDust_develop/opendust/outputs/resulta_chain_rotation_analysis",
+  "status": "complete"
+}
