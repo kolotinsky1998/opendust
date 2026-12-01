@@ -1,0 +1,19 @@
+{
+  "correction_coefficients_1e4e": [
+    -5.0942319026145265e-18,
+    0.1493666175351829
+  ],
+  "field_coefficients_kV_m": [
+    2.2809975922520684,
+    1.2069129440748578,
+    -0.3478379039799873
+  ],
+  "original_vertical_rms_over_mg": 0.05179618539066607,
+  "additive_vertical_rms_over_mg": 0.049050229073662716,
+  "original_vertical_max_abs_over_mg": 0.09851557925419727,
+  "additive_vertical_max_abs_over_mg": 0.08857666275494344,
+  "original_approx_J": 0.4651449788331416,
+  "additive_approx_J": 0.6301176244910782,
+  "radial_gradient_V_m2": -8873200.289818302,
+  "interpretation": "Q_new = Q_PIC + e*1e4*(a1*x+a2*x^2); correction is nonnegative and monotone"
+}

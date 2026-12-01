@@ -4,6 +4,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import jax.numpy as jnp
+
+from opendust_jax.physics import update_dust_charges_C
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_DIR = REPO_ROOT / "examples" / "ChainRotationBayesianOptimization"
@@ -44,6 +47,44 @@ def test_configuration_has_requested_two_iteration_levels_and_fixed_particle_cou
     assert value.density_bounds_m3 == (5.0e13, 2.0e15)
     assert value.initial_temperature_eV == 5.0
     assert value.initial_density_m3 == 1.0e14
+
+
+def test_vertical_configuration_extends_legacy_workflow_without_changing_it():
+    legacy = config()
+    vertical = simulation.load_config(EXAMPLE_DIR / "vertical_optimization_config.json")
+    assert not legacy.vertical_mode
+    assert legacy.inner_iterations == 6
+    assert vertical.vertical_mode
+    assert vertical.minimum_inner_iterations == 6
+    assert vertical.inner_iterations == 12
+    assert vertical.electron_sticking_bounds == (0.2, 1.0)
+    assert vertical.initial_electron_sticking_probability == 1.0
+    assert vertical.slurm_wall_time_s == 604800.0
+    case = simulation.evaluation_case(vertical, 0, 5.0, 1.0e14)
+    assert case.electron_sticking_probability == 1.0
+    assert case.name.endswith("_se_1")
+
+
+def test_electron_sticking_scales_only_electron_charge_increment():
+    charge = jnp.asarray([-2.0e-15])
+    common = dict(
+        charges_C=charge,
+        modes=jnp.asarray([2]),
+        absorbed_counts=jnp.asarray([3.0]),
+        radii_m=jnp.asarray([5.25e-6]),
+        superion_charge_C=2.0e-18,
+        density_m3=1.0e14,
+        electron_temperature_K=58000.0,
+        ion_temperature_K=290.0,
+        ion_mass_kg=6.6335209e-26,
+        flow_speed_m_s=1000.0,
+        dt_s=1.0e-8,
+    )
+    zero = np.asarray(update_dust_charges_C(**common, electron_sticking_probability=0.0))
+    half = np.asarray(update_dust_charges_C(**common, electron_sticking_probability=0.5))
+    full = np.asarray(update_dust_charges_C(**common, electron_sticking_probability=1.0))
+    np.testing.assert_allclose(half - zero, 0.5 * (full - zero), rtol=2e-5)
+    np.testing.assert_allclose(zero - np.asarray(charge), 3.0 * 2.0e-18, rtol=2e-5)
 
 
 def test_expanded_geometry_has_exact_buffers_without_eight_debye_minimum():
@@ -152,6 +193,53 @@ def test_heteroscedastic_gp_and_noisy_ei_are_finite_and_bounded():
     assert 0.0 <= probability <= 1.0
 
 
+def test_three_dimensional_gp_and_parameter_transform_include_sticking():
+    x = np.asarray(
+        [[0.0, 0.0, 1.0], [0.3, 0.2, 0.7], [0.7, 0.8, 0.2], [1.0, 1.0, 0.0]]
+    )
+    gp = bo.HeteroscedasticGP().fit(x, np.asarray([3.0, 1.0, 2.0, 4.0]), np.full(4, 0.1))
+    point, acquisition, probability = bo.propose_noisy_expected_improvement(
+        gp, 1.0, seed=12, candidate_count=64, fantasies=16
+    )
+    assert point.shape == (3,)
+    assert acquisition >= 0.0
+    assert 0.0 <= probability <= 1.0
+    scaled = bo.scale_parameters(5.0, 1.0e14, (3.0, 6.0), (5e13, 2e15), 0.6, (0.2, 1.0))
+    restored = bo.unscale_parameters(scaled, (3.0, 6.0), (5e13, 2e15), (0.2, 1.0))
+    assert restored == pytest.approx((5.0, 1.0e14, 0.6))
+
+
+def test_vertical_objective_uses_total_force_uncertainty_and_exact_weight():
+    experiment = bo.load_experimental_forces(config().experimental_force_csv)
+    rng = np.random.default_rng(17)
+    samples = 300
+    force = np.zeros((samples, 8, 3))
+    force[:, :, :2] = (
+        experiment.normal_force_N[None, :, None] * experiment.radial_directions
+        + experiment.tangential_force_N[None, :, None]
+        * experiment.tangential_directions
+    )
+    charge = np.full((samples, 8), -3.0e-15)
+    weight = 8.86e-12
+    vertical = 0.01 * weight + rng.normal(scale=0.02 * weight, size=(samples, 8))
+    result = bo.evaluate_force_objective(
+        force,
+        charge,
+        experiment,
+        vertical_force_history_N=vertical,
+        dust_weight_N=weight,
+        bootstrap_replicates=64,
+        seed=3,
+    )
+    assert result.vertical_component > 0.0
+    assert result.vertical_rms_over_weight == pytest.approx(
+        np.sqrt(np.mean((np.mean(vertical, axis=0) / weight) ** 2))
+    )
+    assert result.value == pytest.approx(
+        (result.tangential_component + result.normal_component + result.vertical_component) / 3
+    )
+
+
 def test_parameter_transform_is_logarithmic_in_density_and_roundtrips():
     value = config()
     point = bo.scale_parameters(
@@ -207,6 +295,15 @@ def test_slurm_is_single_rocky_three_day_gpu_job():
     assert "#SBATCH --array" not in text
 
 
+def test_vertical_slurm_is_single_rocky_seven_day_gpu_job():
+    text = (EXAMPLE_DIR / "slurm_vertical_optimization.sh").read_text(encoding="utf-8")
+    assert "#SBATCH --partition=rocky" in text
+    assert "#SBATCH --account=proj_1827" in text
+    assert "#SBATCH --gres=gpu:1" in text
+    assert "#SBATCH --time=7-00:00:00" in text
+    assert "#SBATCH --array" not in text
+
+
 def test_postprocessing_declares_complete_png_pdf_report_set():
     text = (EXAMPLE_DIR / "postprocess.py").read_text(encoding="utf-8")
     for stem in (
@@ -220,3 +317,5 @@ def test_postprocessing_declares_complete_png_pdf_report_set():
         assert stem in text
     assert 'f"{stem}.png"' in text
     assert 'f"{stem}.pdf"' in text
+    assert "vertical_optimization_diagnostics" in text
+    assert "validation_comparison" in text

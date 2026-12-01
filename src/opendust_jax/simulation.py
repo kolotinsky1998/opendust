@@ -261,6 +261,10 @@ class OpenDustJAX:
         self._dust_modes = jnp.asarray(
             [mode_values[d.charge_mode] for d in self.dust_particles], dtype=jnp.int32
         )
+        self._dust_electron_sticking = jnp.asarray(
+            [d.electron_sticking_probability for d in self.dust_particles],
+            dtype=jnp.float32,
+        )
         self.charging_substeps = self._resolve_charging_substeps()
         self.charging_dt_s = simulation.dt_s / self.charging_substeps
         (
@@ -868,6 +872,7 @@ class OpenDustJAX:
             self.plasma.ion_mass_kg,
             self.plasma.flow_speed_m_s,
             self.simulation.dt_s,
+            self._dust_electron_sticking,
         )
         positions, injected_velocity = self._reinject(
             drifted, half_velocity, invalid, reinjection_key
@@ -988,6 +993,7 @@ class OpenDustJAX:
                 self.plasma.ion_mass_kg,
                 self.plasma.flow_speed_m_s,
                 self.charging_dt_s,
+                self._dust_electron_sticking,
             )
             reinjection_key = jax.random.fold_in(subcycle_key, substep_index)
             positions, injected_velocity = self._reinject(
@@ -1202,6 +1208,7 @@ class OpenDustJAX:
                 self.plasma.ion_mass_kg,
                 self.plasma.flow_speed_m_s,
                 segment_dt,
+                self._dust_electron_sticking,
             )
             reinjection_key = jax.random.fold_in(
                 jax.random.fold_in(

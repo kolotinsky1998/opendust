@@ -345,6 +345,7 @@ class DustParticleSI:
     radius_m: float
     initial_charge_C: float = 0.0
     charge_mode: ChargeMode = "fixed"
+    electron_sticking_probability: float = 1.0
 
     def __post_init__(self) -> None:
         if len(self.position_m) != 3 or not all(math.isfinite(x) for x in self.position_m):
@@ -354,6 +355,11 @@ class DustParticleSI:
             raise ValueError("initial_charge_C must be finite")
         if self.charge_mode not in ("fixed", "oml", "self_consistent"):
             raise ValueError("unknown charge_mode")
+        if (
+            not math.isfinite(self.electron_sticking_probability)
+            or not 0.0 <= self.electron_sticking_probability <= 1.0
+        ):
+            raise ValueError("electron_sticking_probability must lie in [0, 1]")
 
 
 @dataclass(frozen=True)

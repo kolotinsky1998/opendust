@@ -54,10 +54,14 @@ class ObjectiveResult:
     variance: float
     tangential_component: float
     normal_component: float
+    vertical_component: float
     radial_gradient_V_m2: float
     radial_gradient_std_V_m2: float
     block_length: int
     bootstrap_replicates: int
+    vertical_rms_over_weight: float
+    vertical_max_abs_over_weight: float
+    vertical_ci_contains_zero: bool
     force_rows: tuple[dict[str, float | int], ...]
 
 
@@ -204,6 +208,8 @@ def evaluate_force_objective(
     charge_history_C: np.ndarray,
     experiment: ExperimentalForces,
     *,
+    vertical_force_history_N: np.ndarray | None = None,
+    dust_weight_N: float | None = None,
     bootstrap_replicates: int = 1000,
     seed: int = 0,
 ) -> ObjectiveResult:
@@ -212,18 +218,50 @@ def evaluate_force_objective(
     if charge.shape != force.shape[:2]:
         raise ValueError("charge history must match force samples and particles")
     tangential, normal = project_xy_forces(force, experiment)
-    block_length = choose_block_length(tangential, normal, charge)
+    vertical = None
+    if vertical_force_history_N is not None:
+        vertical = np.asarray(vertical_force_history_N, dtype=np.float64)
+        if vertical.shape != charge.shape:
+            raise ValueError("vertical force history must match charge history")
+        if dust_weight_N is None or not math.isfinite(dust_weight_N) or dust_weight_N <= 0:
+            raise ValueError("positive dust_weight_N is required with vertical forces")
+    block_length = choose_block_length(
+        tangential, normal, charge, *(() if vertical is None else (vertical,))
+    )
     rng = np.random.default_rng(seed)
     indices = moving_block_indices(len(force), block_length, bootstrap_replicates, rng)
     tangential_boot = np.mean(tangential[indices], axis=1)
     normal_boot = np.mean(normal[indices], axis=1)
     charge_boot = np.mean(charge[indices], axis=1)
+    vertical_boot = None if vertical is None else np.mean(vertical[indices], axis=1)
     tangential_mean = np.mean(tangential, axis=0)
     normal_mean = np.mean(normal, axis=0)
     charge_mean = np.mean(charge, axis=0)
     tangential_variance = np.var(tangential_boot, axis=0, ddof=1)
     normal_variance = np.var(normal_boot, axis=0, ddof=1)
     charge_variance = np.var(charge_boot, axis=0, ddof=1)
+    if vertical is None:
+        vertical_mean = np.zeros(charge.shape[1])
+        vertical_variance = np.ones(charge.shape[1])
+        vertical_component = 0.0
+        vertical_rms = 0.0
+        vertical_maximum = 0.0
+        vertical_contains_zero = True
+    else:
+        vertical_mean = np.mean(vertical, axis=0)
+        vertical_variance = np.maximum(
+            np.var(vertical_boot, axis=0, ddof=1),
+            (1.0e-8 * float(dust_weight_N)) ** 2,
+        )
+        vertical_component = 0.5 * float(
+            np.mean(vertical_mean**2 / vertical_variance)
+        )
+        normalized_vertical = vertical_mean / float(dust_weight_N)
+        vertical_rms = float(np.sqrt(np.mean(normalized_vertical**2)))
+        vertical_maximum = float(np.max(np.abs(normalized_vertical)))
+        vertical_contains_zero = bool(
+            np.all(np.abs(vertical_mean) <= 1.96 * np.sqrt(vertical_variance))
+        )
     force_charge_covariance = np.asarray(
         [
             np.cov(normal_boot[:, i], charge_boot[:, i], ddof=1)[0, 1]
@@ -292,8 +330,17 @@ def evaluate_force_objective(
         jr = 0.5 * np.mean(
             (corrected - experimental_normal[index]) ** 2 / replicate_normal_variance
         )
-        objectives[index] = jt + jr
-    objective = tangential_component + normal_component
+        jz = (
+            0.0
+            if vertical_boot is None
+            else 0.5 * np.mean(vertical_boot[index] ** 2 / vertical_variance)
+        )
+        objectives[index] = (jt + jr + jz) / (3.0 if vertical is not None else 1.0)
+    objective = (
+        (tangential_component + normal_component + vertical_component) / 3.0
+        if vertical is not None
+        else tangential_component + normal_component
+    )
     objective_variance = max(float(np.var(objectives, ddof=1)), 1.0e-12)
     rows = []
     for i, particle_id in enumerate(experiment.particle_ids):
@@ -336,6 +383,17 @@ def evaluate_force_objective(
                 "charge_ci95_high_C": float(
                     charge_mean[i] + 1.96 * math.sqrt(charge_variance[i])
                 ),
+                "mean_vertical_force_N": float(vertical_mean[i]),
+                "vertical_force_sem_N": float(math.sqrt(vertical_variance[i])),
+                "vertical_force_ci95_low_N": float(
+                    vertical_mean[i] - 1.96 * math.sqrt(vertical_variance[i])
+                ),
+                "vertical_force_ci95_high_N": float(
+                    vertical_mean[i] + 1.96 * math.sqrt(vertical_variance[i])
+                ),
+                "vertical_force_over_weight": float(
+                    0.0 if dust_weight_N is None else vertical_mean[i] / dust_weight_N
+                ),
             }
         )
     return ObjectiveResult(
@@ -343,10 +401,14 @@ def evaluate_force_objective(
         objective_variance,
         tangential_component,
         normal_component,
+        vertical_component,
         gradient,
         float(np.std(gradients, ddof=1)),
         block_length,
         bootstrap_replicates,
+        vertical_rms,
+        vertical_maximum,
+        vertical_contains_zero,
         tuple(rows),
     )
 
@@ -384,14 +446,15 @@ class HeteroscedasticGP:
         noise = np.asarray(noise_variance, dtype=np.float64)
         if (
             x.ndim != 2
-            or x.shape[1] != 2
+            or x.shape[1] < 1
             or y.shape != (len(x),)
             or noise.shape != y.shape
         ):
-            raise ValueError("GP inputs must be (n,2), (n,), and (n,)")
+            raise ValueError("GP inputs must be (n,d), (n,), and (n,)")
         if np.any(noise <= 0.0):
             raise ValueError("GP observation variances must be positive")
         self.x = x
+        dimension = x.shape[1]
         self.y_mean = float(np.mean(y))
         self.y_scale = max(float(np.std(y)), abs(self.y_mean) * 0.05, 1.0e-9)
         normalized_y = (y - self.y_mean) / self.y_scale
@@ -418,13 +481,13 @@ class HeteroscedasticGP:
             value += 0.5 * float(np.sum((parameters[1:] - math.log(0.3)) ** 2 / 1.5**2))
             return value
 
-        initial = np.log(np.asarray([1.0, 0.3, 0.3]))
+        initial = np.log(np.asarray([1.0] + [0.3] * dimension))
         result = optimize.minimize(
             likelihood,
             initial,
             method="L-BFGS-B",
             bounds=((math.log(0.01), math.log(100.0)),)
-            + ((math.log(0.03), math.log(3.0)),) * 2,
+            + ((math.log(0.03), math.log(3.0)),) * dimension,
         )
         parameters = (
             result.x if result.success and np.all(np.isfinite(result.x)) else initial
@@ -468,13 +531,14 @@ def propose_noisy_expected_improvement(
 ) -> tuple[np.ndarray, float, float]:
     if candidate_count < 16 or fantasies < 8:
         raise ValueError("NEI candidate and fantasy counts are too small")
-    sampler = stats.qmc.Sobol(d=2, scramble=True, seed=seed)
+    if gp.x is None:
+        raise RuntimeError("fit the GP before proposing a point")
+    dimension = gp.x.shape[1]
+    sampler = stats.qmc.Sobol(d=dimension, scramble=True, seed=seed)
     power = math.ceil(math.log2(candidate_count))
     candidates = sampler.random_base2(power)[:candidate_count]
     mean, variance = gp.predict(candidates)
     rng = np.random.default_rng(seed + 17)
-    if gp.x is None:
-        raise RuntimeError("fit the GP before proposing a point")
     observed_mean, observed_variance = gp.predict(gp.x)
     incumbent_samples = np.min(
         observed_mean[:, None]
@@ -501,7 +565,7 @@ def propose_noisy_expected_improvement(
             negative_ei,
             candidates[index],
             method="L-BFGS-B",
-            bounds=((0.0, 1.0), (0.0, 1.0)),
+            bounds=((0.0, 1.0),) * dimension,
         )
         if result.success:
             value = -float(result.fun)
@@ -521,29 +585,42 @@ def scale_parameters(
     density_m3: float,
     temperature_bounds_eV: tuple[float, float],
     density_bounds_m3: tuple[float, float],
+    electron_sticking_probability: float | None = None,
+    electron_sticking_bounds: tuple[float, float] = (0.0, 1.0),
 ) -> np.ndarray:
     lower_t, upper_t = temperature_bounds_eV
     lower_n, upper_n = map(math.log10, density_bounds_m3)
-    return np.asarray(
-        [
+    values = [
             (electron_temperature_eV - lower_t) / (upper_t - lower_t),
             (math.log10(density_m3) - lower_n) / (upper_n - lower_n),
-        ]
-    )
+    ]
+    if electron_sticking_probability is not None:
+        lower_s, upper_s = electron_sticking_bounds
+        values.append(
+            (electron_sticking_probability - lower_s) / (upper_s - lower_s)
+        )
+    return np.asarray(values)
 
 
 def unscale_parameters(
     point: np.ndarray,
     temperature_bounds_eV: tuple[float, float],
     density_bounds_m3: tuple[float, float],
-) -> tuple[float, float]:
+    electron_sticking_bounds: tuple[float, float] | None = None,
+) -> tuple[float, ...]:
     point = np.clip(np.asarray(point, dtype=np.float64), 0.0, 1.0)
     lower_t, upper_t = temperature_bounds_eV
     lower_n, upper_n = map(math.log10, density_bounds_m3)
-    return (
+    values = [
         float(lower_t + point[0] * (upper_t - lower_t)),
         float(10.0 ** (lower_n + point[1] * (upper_n - lower_n))),
-    )
+    ]
+    if electron_sticking_bounds is not None:
+        if len(point) != 3:
+            raise ValueError("three-dimensional point required for sticking parameter")
+        lower_s, upper_s = electron_sticking_bounds
+        values.append(float(lower_s + point[2] * (upper_s - lower_s)))
+    return tuple(values)
 
 
 __all__ = [

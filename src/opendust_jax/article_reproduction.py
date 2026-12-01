@@ -278,8 +278,14 @@ def fit_required_field_constrained(
     active_z_min_m: float,
     active_z_max_m: float,
     minimum_vertex_z_m: float | None = None,
+    covariance_V2: np.ndarray | None = None,
 ) -> ConstrainedFieldFit:
-    """Fit a field inside the strict presheath-admissible coefficient region."""
+    """Fit a field inside the strict presheath-admissible coefficient region.
+
+    ``covariance_V2`` optionally supplies the covariance of the required-field
+    estimates in SI units.  The legacy unweighted fit is unchanged when it is
+    omitted.
+    """
     if not active_z_min_m < active_z_max_m:
         raise ValueError("active_z_min_m must be smaller than active_z_max_m")
     z_paper_mm = np.asarray(paper_z_m(z_sim_m, height_m), dtype=np.float64) * 1.0e3
@@ -288,6 +294,17 @@ def fit_required_field_constrained(
         raise ValueError("field-fit coordinates and values must be matching 1D arrays")
     if not np.all(np.isfinite(z_paper_mm)) or not np.all(np.isfinite(target_V_mm)):
         raise ValueError("field-fit inputs must be finite")
+    precision = None
+    if covariance_V2 is not None:
+        covariance = np.asarray(covariance_V2, dtype=np.float64)
+        if covariance.shape != (len(target_V_mm), len(target_V_mm)):
+            raise ValueError("field covariance must have shape (particles, particles)")
+        if not np.all(np.isfinite(covariance)):
+            raise ValueError("field covariance must be finite")
+        covariance = 0.5 * (covariance + covariance.T) / 1.0e6
+        scale = max(float(np.max(np.diag(covariance))), np.finfo(float).tiny)
+        covariance.flat[:: len(covariance) + 1] += 1.0e-9 * scale
+        precision = np.linalg.pinv(covariance, rcond=1.0e-10)
     unconstrained = fit_required_field(
         np.asarray(z_sim_m, dtype=np.float64),
         np.asarray(required_field_sim_V_m, dtype=np.float64),
@@ -297,7 +314,7 @@ def fit_required_field_constrained(
 
     def residual(field: PaperElectricField) -> float:
         error = np.asarray(field.value_V_mm(z_paper_mm)) - target_V_mm
-        return float(error @ error)
+        return float(error @ error if precision is None else error @ precision @ error)
 
     unconstrained_residual = residual(unconstrained)
     if degree == 1:
@@ -334,7 +351,10 @@ def fit_required_field_constrained(
     )
     if not active_z_min_m < requested_vertex_min_m < active_z_max_m:
         raise ValueError("minimum_vertex_z_m must lie inside the active interval")
-    vertex_sim_lower_m = requested_vertex_min_m + margin_m
+    # A concave-down quadratic rises between both active endpoints only when
+    # its maximum lies after the active-interval midpoint.  The custom dust
+    # bound may be weaker, so enforce both parts of the presheath model here.
+    vertex_sim_lower_m = max(requested_vertex_min_m, midpoint_m) + margin_m
     vertex_sim_upper_m = active_z_max_m - margin_m
     half_height_mm = 0.5 * height_m * 1.0e3
     vertex_paper_lower_mm = half_height_mm - vertex_sim_upper_m * 1.0e3
@@ -505,7 +525,10 @@ def artifact_fingerprint(payload: Mapping[str, Any]) -> str:
             return {
                 key: compatible(item)
                 for key, item in value.items()
-                if not (key == "minimum_vertex_z_m" and item is None)
+                if not (
+                    (key == "minimum_vertex_z_m" and item is None)
+                    or (key == "electron_sticking_probability" and item == 1.0)
+                )
             }
         if isinstance(value, (list, tuple)):
             return [compatible(item) for item in value]

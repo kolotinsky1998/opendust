@@ -11,7 +11,7 @@ import math
 import os
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -34,8 +34,10 @@ from simulation import (
     artifact_prefix,
     atomic_write_json,
     build_geometry,
+    config_payload,
     evaluation_case,
     evaluation_directory,
+    final_stage_prefix,
     load_config,
     read_stage,
     run_evaluation,
@@ -63,7 +65,7 @@ def log_event(config, event: str, **values: Any) -> None:
 
 
 def optimization_fingerprint(config) -> str:
-    payload = asdict(config)
+    payload = config_payload(config)
     payload["output_dir"] = str(config.output_dir)
     payload["experimental_force_csv"] = str(config.experimental_force_csv)
     payload["experimental_force_sha256"] = hashlib.sha256(
@@ -94,7 +96,7 @@ def analyze_evaluation(
 ) -> dict[str, Any]:
     directory = evaluation_directory(config, case)
     objective_path = directory / "objective.json"
-    final_prefix = artifact_prefix(config, case, config.inner_iterations)
+    final_prefix = final_stage_prefix(config, case)
     metadata, arrays = read_stage(final_prefix)
     if objective_path.is_file():
         cached = json.loads(objective_path.read_text(encoding="utf-8"))
@@ -111,10 +113,21 @@ def analyze_evaluation(
     burn_in = int(metadata["burn_in_step"])
     force_history = arrays["nonexternal_force_history_N"][burn_in:]
     charge_history = arrays["charge_history_C"][burn_in:]
+    vertical_history = None
+    dust_weight = None
+    if config.vertical_mode:
+        dust_weight = config.dust_mass_kg * config.gravity_m_s2
+        vertical_history = (
+            arrays["nonexternal_force_history_N"][burn_in:, :, 2]
+            + arrays["external_force_history_N"][burn_in:, :, 2]
+            + dust_weight
+        )
     result = evaluate_force_objective(
         force_history,
         charge_history,
         experiment,
+        vertical_force_history_N=vertical_history,
+        dust_weight_N=dust_weight,
         bootstrap_replicates=config.bootstrap_replicates,
         seed=case.seed + 7919,
     )
@@ -129,11 +142,16 @@ def analyze_evaluation(
         "case_name": case.name,
         "electron_temperature_eV": case.electron_temperature_eV,
         "reference_density_m3": case.reference_density_m3,
+        "electron_sticking_probability": case.electron_sticking_probability,
         "objective": result.value,
         "objective_variance": result.variance,
         "objective_std": math.sqrt(result.variance),
         "tangential_component": result.tangential_component,
         "normal_component": result.normal_component,
+        "vertical_component": result.vertical_component,
+        "vertical_rms_over_weight": result.vertical_rms_over_weight,
+        "vertical_max_abs_over_weight": result.vertical_max_abs_over_weight,
+        "vertical_ci_contains_zero": result.vertical_ci_contains_zero,
         "radial_gradient_V_m2": result.radial_gradient_V_m2,
         "radial_gradient_std_V_m2": result.radial_gradient_std_V_m2,
         "block_length": result.block_length,
@@ -157,6 +175,23 @@ def analyze_evaluation(
         "charge_sem_above_one_percent": metadata["charge_sem_above_one_percent"],
         "stationarity_warning": metadata["stationarity_warning"],
     }
+    manifest_path = directory / "evaluation_manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        value["final_inner_iteration"] = int(manifest["final_iteration"])
+        value["field_converged"] = bool(manifest["field_converged"])
+    else:
+        value["final_inner_iteration"] = config.inner_iterations
+        value["field_converged"] = not config.vertical_mode
+    value["physically_acceptable"] = bool(
+        (not config.vertical_mode)
+        or (
+            result.vertical_rms_over_weight < config.vertical_rms_acceptance
+            and result.vertical_max_abs_over_weight < config.vertical_max_acceptance
+            and result.vertical_ci_contains_zero
+            and value["field_converged"]
+        )
+    )
     atomic_write_json(objective_path, value)
     return value
 
@@ -186,11 +221,16 @@ def write_evaluations_csv(config, records: list[dict[str, Any]]) -> None:
         "case_name",
         "electron_temperature_eV",
         "reference_density_m3",
+        "electron_sticking_probability",
         "objective",
         "objective_variance",
         "objective_std",
         "tangential_component",
         "normal_component",
+        "vertical_component",
+        "vertical_rms_over_weight",
+        "vertical_max_abs_over_weight",
+        "vertical_ci_contains_zero",
         "radial_gradient_V_m2",
         "radial_gradient_std_V_m2",
         "block_length",
@@ -199,6 +239,9 @@ def write_evaluations_csv(config, records: list[dict[str, Any]]) -> None:
         "noisy_expected_improvement",
         "probability_of_one_percent_improvement",
         "final_relative_field_change",
+        "final_inner_iteration",
+        "field_converged",
+        "physically_acceptable",
         "screening_length_m",
         "domain_radius_m",
         "domain_height_m",
@@ -224,6 +267,12 @@ def _training_data(config, records):
                 record["reference_density_m3"],
                 config.temperature_bounds_eV,
                 config.density_bounds_m3,
+                (
+                    record["electron_sticking_probability"]
+                    if config.vertical_mode
+                    else None
+                ),
+                config.electron_sticking_bounds,
             )
             for record in records
         ]
@@ -235,7 +284,13 @@ def _training_data(config, records):
 
 def propose_parameters(config, records):
     if not records:
-        return config.initial_temperature_eV, config.initial_density_m3, None, None
+        return (
+            config.initial_temperature_eV,
+            config.initial_density_m3,
+            config.initial_electron_sticking_probability,
+            None,
+            None,
+        )
     points, values, variances = _training_data(config, records)
     gp = HeteroscedasticGP().fit(points, values, variances)
     incumbent = float(np.min(values))
@@ -248,22 +303,34 @@ def propose_parameters(config, records):
             fantasies=config.acquisition_fantasies,
         )
         if np.min(np.linalg.norm(points - point[None, :], axis=1)) > 1.0e-4:
-            temperature, density = unscale_parameters(
-                point, config.temperature_bounds_eV, config.density_bounds_m3
+            parameters = unscale_parameters(
+                point,
+                config.temperature_bounds_eV,
+                config.density_bounds_m3,
+                config.electron_sticking_bounds if config.vertical_mode else None,
             )
-            return temperature, density, acquisition, probability
+            temperature, density = parameters[:2]
+            sticking = parameters[2] if config.vertical_mode else 1.0
+            return temperature, density, sticking, acquisition, probability
     # Degenerate acquisition: deterministic maximin Sobol fallback.
     candidates = stats.qmc.Sobol(
-        d=2, scramble=True, seed=config.base_seed + len(records)
+        d=3 if config.vertical_mode else 2,
+        scramble=True,
+        seed=config.base_seed + len(records),
     ).random_base2(12)
     distances = np.min(
         np.linalg.norm(candidates[:, None, :] - points[None, :, :], axis=2), axis=1
     )
     point = candidates[int(np.argmax(distances))]
-    temperature, density = unscale_parameters(
-        point, config.temperature_bounds_eV, config.density_bounds_m3
+    parameters = unscale_parameters(
+        point,
+        config.temperature_bounds_eV,
+        config.density_bounds_m3,
+        config.electron_sticking_bounds if config.vertical_mode else None,
     )
-    return temperature, density, 0.0, 1.0
+    temperature, density = parameters[:2]
+    sticking = parameters[2] if config.vertical_mode else 1.0
+    return temperature, density, sticking, 0.0, 1.0
 
 
 def _remaining_time_allows(
@@ -274,9 +341,8 @@ def _remaining_time_allows(
         maximum_runtime = max(
             float(record["evaluation_duration_s"]) for record in records
         )
-        required = (
-            config.runtime_multiplier * maximum_runtime + config.shutdown_reserve_s
-        )
+        multiplier = config.runtime_multiplier + (1.0 if config.vertical_mode else 0.0)
+        required = multiplier * maximum_runtime + config.shutdown_reserve_s
     else:
         required = config.initial_runtime_reserve_s + config.shutdown_reserve_s
     return remaining >= required, remaining, required
@@ -321,9 +387,13 @@ def run(config) -> dict[str, Any]:
                 config, "wall_time_guard", remaining_s=remaining, required_s=required
             )
             break
-        temperature, density, acquisition, improvement_probability = propose_parameters(
-            config, records
-        )
+        (
+            temperature,
+            density,
+            sticking,
+            acquisition,
+            improvement_probability,
+        ) = propose_parameters(config, records)
         if len(records) >= config.minimum_evaluations_before_stopping:
             if (
                 improvement_probability is not None
@@ -335,7 +405,7 @@ def run(config) -> dict[str, Any]:
             if low_improvement_count >= config.consecutive_low_improvement:
                 stop_reason = "low_probability_of_one_percent_improvement"
                 break
-        case = evaluation_case(config, len(records), temperature, density)
+        case = evaluation_case(config, len(records), temperature, density, sticking)
         case_started = time.monotonic()
         log_event(
             config,
@@ -343,6 +413,7 @@ def run(config) -> dict[str, Any]:
             evaluation_index=case.index,
             electron_temperature_eV=temperature,
             reference_density_m3=density,
+            electron_sticking_probability=sticking,
             noisy_expected_improvement=acquisition,
             probability_of_one_percent_improvement=improvement_probability,
         )
@@ -397,6 +468,10 @@ def run(config) -> dict[str, Any]:
             objective_std=record["objective_std"],
             tangential_component=record["tangential_component"],
             normal_component=record["normal_component"],
+            vertical_component=record["vertical_component"],
+            vertical_rms_over_weight=record["vertical_rms_over_weight"],
+            vertical_max_abs_over_weight=record["vertical_max_abs_over_weight"],
+            physically_acceptable=record["physically_acceptable"],
             radial_gradient_V_m2=record["radial_gradient_V_m2"],
         )
         atomic_write_json(
@@ -412,7 +487,59 @@ def run(config) -> dict[str, Any]:
 
     records = discover_evaluations(config)
     write_evaluations_csv(config, records)
-    best = min(records, key=lambda record: record["objective"]) if records else None
+    objective_best = min(records, key=lambda record: record["objective"]) if records else None
+    acceptable_records = [
+        record for record in records if record.get("physically_acceptable", True)
+    ]
+    best = (
+        min(acceptable_records, key=lambda record: record["objective"])
+        if acceptable_records
+        else objective_best
+    )
+    validation = None
+    if config.vertical_mode and records:
+        acceptable = [record for record in records if record["physically_acceptable"]]
+        validation_target = (
+            min(acceptable, key=lambda record: record["objective"])
+            if acceptable
+            else None
+        )
+        if validation_target is not None:
+            validation_case = evaluation_case(
+                config,
+                10000 + int(validation_target["evaluation_index"]),
+                float(validation_target["electron_temperature_eV"]),
+                float(validation_target["reference_density_m3"]),
+                float(validation_target["electron_sticking_probability"]),
+            )
+            validation_case = replace(
+                validation_case,
+                name=f"validation_of_{validation_target['case_name']}",
+                seed=validation_case.seed + config.validation_seed_offset,
+            )
+            validation_started = time.monotonic()
+            log_event(
+                config,
+                "validation_started",
+                source_evaluation=validation_target["evaluation_index"],
+                case_name=validation_case.name,
+            )
+            run_evaluation(config, validation_case)
+            validation = analyze_evaluation(
+                config, validation_case, time.monotonic() - validation_started
+            )
+            validation["source_evaluation_index"] = validation_target[
+                "evaluation_index"
+            ]
+            validation["confirmed"] = bool(validation["physically_acceptable"])
+            atomic_write_json(config.output_dir / "validation_result.json", validation)
+            log_event(
+                config,
+                "validation_completed",
+                confirmed=validation["confirmed"],
+                objective=validation["objective"],
+                vertical_rms_over_weight=validation["vertical_rms_over_weight"],
+            )
     final_state = {
         "status": "complete",
         "optimization_fingerprint": fingerprint,
@@ -421,6 +548,9 @@ def run(config) -> dict[str, Any]:
         "consecutive_low_improvement": low_improvement_count,
         "elapsed_s": time.monotonic() - started,
         "best_evaluation": best,
+        "best_objective_evaluation": objective_best,
+        "has_physically_acceptable_evaluation": bool(acceptable_records),
+        "validation": validation,
     }
     atomic_write_json(state_path, final_state)
     log_event(

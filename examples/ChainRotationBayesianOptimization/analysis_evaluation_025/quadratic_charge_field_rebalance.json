@@ -1,0 +1,26 @@
+{
+  "method": "frozen ion orbit/collection; Coulomb dust-dust recomputed",
+  "recommended_regularization": 0.0001,
+  "charge_coefficients_1e4e_in_normalized_x": [
+    2.4799161550593323,
+    -3.0152827410714534e-16,
+    -0.20280665817786042
+  ],
+  "field_coefficients_kV_m_in_normalized_x": [
+    2.337106330560902,
+    0.8960678422688935,
+    -0.17533912342713318
+  ],
+  "original_vertical_rms_over_mg": 0.05179618539066607,
+  "fitted_vertical_rms_over_mg": 0.012458020328287614,
+  "original_vertical_max_abs_over_mg": 0.09851557925419727,
+  "fitted_vertical_max_abs_over_mg": 0.01660991104066071,
+  "original_approx_J": 0.4651449788331416,
+  "fitted_approx_J": 0.7100100255654755,
+  "original_approx_J_t": 0.34598684915523864,
+  "original_approx_J_r": 0.11915812967790294,
+  "fitted_approx_J_t": 0.4492224016934325,
+  "fitted_approx_J_r": 0.26078762387204296,
+  "original_radial_gradient_V_m2": -8661788.282713078,
+  "fitted_radial_gradient_V_m2": -8673686.175988575
+}

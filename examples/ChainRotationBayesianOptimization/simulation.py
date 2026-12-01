@@ -57,6 +57,8 @@ from opendust_jax.article_reproduction import (
 )
 from opendust_jax.models import (
     BOLTZMANN_J_K,
+    COULOMB_CONSTANT,
+    ELECTRON_MASS_KG,
     ELEMENTARY_CHARGE_C,
     EPSILON_0_F_M,
 )
@@ -115,6 +117,18 @@ class OptimizationConfig:
     background_averaging_blocks: int
     background_minimum_samples_per_convergence_window: int
     base_seed: int
+    vertical_mode: bool = False
+    minimum_inner_iterations: int = 6
+    electron_sticking_bounds: tuple[float, float] = (1.0, 1.0)
+    initial_electron_sticking_probability: float = 1.0
+    initial_field_relaxation: float = 1.0
+    minimum_field_relaxation: float = 0.1
+    maximum_field_relaxation: float = 1.0
+    field_convergence_tolerance: float = 0.01
+    field_convergence_consecutive: int = 2
+    vertical_rms_acceptance: float = 0.02
+    vertical_max_acceptance: float = 0.05
+    validation_seed_offset: int = 1000003
 
     @property
     def dust_radius_m(self) -> float:
@@ -133,6 +147,7 @@ class PlasmaEvaluation:
     reference_density_m3: float
     seed: int
     name: str
+    electron_sticking_probability: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -150,17 +165,57 @@ class OptimizationGeometry:
     chain_midpoint_z_m: float
 
 
+VERTICAL_CONFIG_FIELDS = {
+    "vertical_mode",
+    "minimum_inner_iterations",
+    "electron_sticking_bounds",
+    "initial_electron_sticking_probability",
+    "initial_field_relaxation",
+    "minimum_field_relaxation",
+    "maximum_field_relaxation",
+    "field_convergence_tolerance",
+    "field_convergence_consecutive",
+    "vertical_rms_acceptance",
+    "vertical_max_acceptance",
+    "validation_seed_offset",
+}
+
+
+def config_payload(config: OptimizationConfig) -> dict[str, Any]:
+    value = asdict(config)
+    if not config.vertical_mode:
+        for name in VERTICAL_CONFIG_FIELDS:
+            value.pop(name, None)
+    return value
+
+
 def load_config(path: Path) -> OptimizationConfig:
     raw = json.loads(path.read_text(encoding="utf-8"))
     base = path.resolve().parent
     for name in ("output_dir", "experimental_force_csv"):
         value = Path(raw[name]).expanduser()
         raw[name] = value.resolve() if value.is_absolute() else (base / value).resolve()
-    for name in ("temperature_bounds_eV", "density_bounds_m3", "diagnostic_planes"):
-        raw[name] = tuple(raw[name])
+    for name in (
+        "temperature_bounds_eV",
+        "density_bounds_m3",
+        "diagnostic_planes",
+        "electron_sticking_bounds",
+    ):
+        if name in raw:
+            raw[name] = tuple(raw[name])
     config = OptimizationConfig(**raw)
-    if config.inner_iterations != 6:
-        raise ValueError("Bayesian workflow requires exactly six inner stages")
+    if config.vertical_mode:
+        if not 1 <= config.minimum_inner_iterations <= config.inner_iterations:
+            raise ValueError("vertical workflow requires min stages <= max stages")
+        if config.minimum_inner_iterations < 6 or config.inner_iterations > 12:
+            raise ValueError("vertical workflow requires 6--12 inner stages")
+        lower_s, upper_s = config.electron_sticking_bounds
+        if not 0.0 <= lower_s < upper_s <= 1.0:
+            raise ValueError("electron sticking bounds must lie inside [0, 1]")
+        if not lower_s <= config.initial_electron_sticking_probability <= upper_s:
+            raise ValueError("initial electron sticking lies outside its bounds")
+    elif config.inner_iterations != 6:
+        raise ValueError("legacy Bayesian workflow requires exactly six inner stages")
     if config.particle_count != 2**17:
         raise ValueError("production Bayesian workflow requires exactly 2^17 superions")
     if config.max_evaluations <= 0 or config.max_evaluations > 64:
@@ -197,14 +252,27 @@ def smoke_config(config: OptimizationConfig) -> OptimizationConfig:
         background_maximum_transit_times=5.0,
         background_averaging_blocks=1,
         background_minimum_samples_per_convergence_window=1,
+        inner_iterations=6,
+        minimum_inner_iterations=6,
     )
 
 
 def evaluation_case(
-    config: OptimizationConfig, index: int, temperature_eV: float, density_m3: float
+    config: OptimizationConfig,
+    index: int,
+    temperature_eV: float,
+    density_m3: float,
+    electron_sticking_probability: float | None = None,
 ) -> PlasmaEvaluation:
+    sticking = (
+        config.initial_electron_sticking_probability
+        if electron_sticking_probability is None
+        else float(electron_sticking_probability)
+    )
     temperature_K = temperature_eV * ELEMENTARY_CHARGE_C / BOLTZMANN_J_K
     name = f"evaluation_{index:03d}_Te_{temperature_eV:.6g}eV_n_{density_m3:.6e}"
+    if config.vertical_mode:
+        name += f"_se_{sticking:.6g}"
     return PlasmaEvaluation(
         index,
         temperature_eV,
@@ -212,6 +280,7 @@ def evaluation_case(
         density_m3,
         config.base_seed + 1009 * index,
         name,
+        sticking,
     )
 
 
@@ -346,6 +415,151 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _bootstrap_required_field(
+    config: OptimizationConfig,
+    case: PlasmaEvaluation,
+    metadata: dict[str, Any],
+    arrays: dict[str, np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Estimate required-field means/covariance with shared moving blocks."""
+    burn_in = int(metadata["burn_in_step"])
+    charge = np.asarray(arrays["charge_history_C"][burn_in:], dtype=np.float64)
+    force_z = np.asarray(
+        arrays["nonexternal_force_history_N"][burn_in:, :, 2], dtype=np.float64
+    )
+    count = len(charge)
+    if count < 4:
+        raise ValueError("too few post-burn-in samples for field bootstrap")
+    from bayesian_optimization import choose_block_length, moving_block_indices
+
+    block_length = choose_block_length(charge, force_z)
+    replicates = max(32, int(config.bootstrap_replicates))
+    rng = np.random.default_rng(case.seed + 3571 * int(metadata["iteration"]))
+    indices = moving_block_indices(count, block_length, replicates, rng)
+    q_boot = np.mean(charge[indices], axis=1)
+    f_boot = np.mean(force_z[indices], axis=1)
+    weight = config.dust_mass_kg * config.gravity_m_s2
+    required = -(weight + f_boot) / q_boot
+    mean = -(weight + np.mean(force_z, axis=0)) / np.mean(charge, axis=0)
+    covariance = np.cov(required, rowvar=False, ddof=1)
+    return mean, covariance, block_length
+
+
+def _field_from_dict(value: dict[str, Any]) -> QuadraticElectricFieldSI:
+    names = {
+        "E0_V_m",
+        "alpha_V_m2",
+        "beta_V_m3",
+        "z_min_m",
+        "z_max_m",
+        "enforce_presheath_constraints",
+        "minimum_vertex_z_m",
+    }
+    return QuadraticElectricFieldSI(**{key: value[key] for key in names if key in value})
+
+
+def _vertical_rms_and_uncertainty(
+    arrays: dict[str, np.ndarray], config: OptimizationConfig
+) -> tuple[float, float]:
+    weight = config.dust_mass_kg * config.gravity_m_s2
+    values = np.asarray(arrays["mean_total_force_N"][:, 2]) / weight
+    sem = np.asarray(arrays["sem_total_force_N"][:, 2]) / weight
+    rms = float(np.sqrt(np.mean(values**2)))
+    uncertainty = float(np.sqrt(np.mean(sem**2) / len(sem)))
+    return rms, uncertainty
+
+
+def _relaxed_next_field(
+    config: OptimizationConfig,
+    case: PlasmaEvaluation,
+    geometry: OptimizationGeometry,
+    iteration: int,
+    current_field: QuadraticElectricFieldSI,
+    metadata: dict[str, Any],
+    arrays: dict[str, np.ndarray],
+) -> tuple[QuadraticElectricFieldSI, dict[str, Any], np.ndarray, int]:
+    dust_z = geometry.simulation_positions_m[:, 2]
+    required, covariance, block_length = _bootstrap_required_field(
+        config, case, metadata, arrays
+    )
+    fitted = fit_required_field_constrained(
+        dust_z,
+        required,
+        geometry.height_m,
+        2,
+        active_z_min_m=geometry.quadratic_z_min_m,
+        active_z_max_m=geometry.quadratic_z_max_m,
+        minimum_vertex_z_m=geometry.chain_midpoint_z_m,
+        covariance_V2=covariance,
+    )
+    target = fitted.field.to_simulation(
+        geometry.height_m,
+        z_min_m=geometry.quadratic_z_min_m,
+        z_max_m=geometry.quadratic_z_max_m,
+        minimum_vertex_z_m=geometry.chain_midpoint_z_m,
+    )
+    eta = float(config.initial_field_relaxation)
+    reason = "initial relaxation"
+    if iteration > 1:
+        previous_metadata, previous_arrays = read_stage(
+            artifact_prefix(config, case, iteration - 1)
+        )
+        eta = float(previous_metadata.get("next_field_relaxation", eta))
+        current_rms, current_uncertainty = _vertical_rms_and_uncertainty(arrays, config)
+        previous_rms, previous_uncertainty = _vertical_rms_and_uncertainty(
+            previous_arrays, config
+        )
+        current_values = np.asarray([current_field.value_V_m(float(z)) for z in dust_z])
+        older_field = _field_from_dict(previous_metadata["field"])
+        older_values = np.asarray([older_field.value_V_m(float(z)) for z in dust_z])
+        target_values = np.asarray([target.value_V_m(float(z)) for z in dust_z])
+        oscillating = float((current_values - older_values) @ (target_values - current_values)) < 0.0
+        significant = math.sqrt(current_uncertainty**2 + previous_uncertainty**2)
+        if oscillating or current_rms > previous_rms + significant:
+            eta = max(config.minimum_field_relaxation, 0.5 * eta)
+            reason = "oscillation or significant worsening"
+        elif current_rms < previous_rms - significant:
+            eta = min(config.maximum_field_relaxation, 1.2 * eta)
+            reason = "significant improvement"
+        else:
+            reason = "statistically unchanged"
+
+    candidate = None
+    attempted_eta = eta
+    while attempted_eta >= config.minimum_field_relaxation - 1.0e-15:
+        candidate = QuadraticElectricFieldSI(
+            E0_V_m=current_field.E0_V_m
+            + attempted_eta * (target.E0_V_m - current_field.E0_V_m),
+            alpha_V_m2=current_field.alpha_V_m2
+            + attempted_eta * (target.alpha_V_m2 - current_field.alpha_V_m2),
+            beta_V_m3=current_field.beta_V_m3
+            + attempted_eta * (target.beta_V_m3 - current_field.beta_V_m3),
+            z_min_m=geometry.quadratic_z_min_m,
+            z_max_m=geometry.quadratic_z_max_m,
+            minimum_vertex_z_m=geometry.chain_midpoint_z_m,
+        )
+        try:
+            candidate.validate_for_domain(
+                geometry.height_m, lowest_dust_z_m=float(dust_z[0])
+            )
+            break
+        except ValueError:
+            candidate = None
+            attempted_eta *= 0.5
+    if candidate is None:
+        raise RuntimeError("could not construct an admissible relaxed field")
+    details = {
+        "target_fit": asdict(fitted),
+        "target_simulation_field": asdict(target),
+        "required_field_mean_V_m": required.tolist(),
+        "required_field_covariance_V2": covariance.tolist(),
+        "bootstrap_block_length": block_length,
+        "relaxation": attempted_eta,
+        "relaxation_reason": reason,
+    }
+    return candidate, details, covariance, block_length
+
+
 def stage_field_and_state(
     config: OptimizationConfig,
     case: PlasmaEvaluation,
@@ -368,6 +582,26 @@ def stage_field_and_state(
     previous_metadata, previous = read_stage(
         artifact_prefix(config, case, iteration - 1)
     )
+    if config.vertical_mode:
+        field = _field_from_dict(previous_metadata["next_simulation_field"])
+        field.validate_for_domain(
+            geometry.height_m,
+            lowest_dust_z_m=float(geometry.simulation_positions_m[0, 2]),
+        )
+        mach = article_drift_mach(
+            abs(field.value_V_m(float(dust_z[0]))),
+            pressure_Pa=config.pressure_Pa,
+            neutral_temperature_K=config.neutral_temperature_K,
+            electron_temperature_K=case.electron_temperature_K,
+            ion_mass_kg=config.ion_mass_kg,
+        )
+        return (
+            field,
+            mach,
+            previous["mean_charge_C"],
+            previous_metadata["fingerprint"],
+            previous_metadata.get("next_field_update"),
+        )
     fitted = fit_required_field_constrained(
         dust_z,
         previous["required_field_sim_V_m"],
@@ -421,6 +655,39 @@ def _safe_collision_configuration(plasma, collision_model):
     raise RuntimeError("could not resolve a safe null-collision timestep")
 
 
+def _charging_current_histories(
+    charge_history_C: np.ndarray,
+    dt_s: float,
+    config: OptimizationConfig,
+    case: PlasmaEvaluation,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reconstruct electron and absorbed-ion charging currents.
+
+    The electron current is evaluated directly from the charging law.  The ion
+    current follows from dQ/dt = I_e + I_i; it therefore includes the exact net
+    charge history while avoiding a larger JAX scan history.
+    """
+    charge = np.asarray(charge_history_C, dtype=np.float64)
+    potential = COULOMB_CONSTANT * charge / config.dust_radius_m
+    thermal_flux = case.reference_density_m3 * math.sqrt(
+        BOLTZMANN_J_K * case.electron_temperature_K
+        / (2.0 * math.pi * ELECTRON_MASS_KG)
+    )
+    electron_flux = thermal_flux * np.exp(
+        ELEMENTARY_CHARGE_C * potential
+        / (BOLTZMANN_J_K * case.electron_temperature_K)
+    )
+    area = 4.0 * math.pi * config.dust_radius_m**2
+    electron_current = (
+        -ELEMENTARY_CHARGE_C
+        * case.electron_sticking_probability
+        * electron_flux
+        * area
+    )
+    net_current = np.gradient(charge, dt_s, axis=0, edge_order=1)
+    return electron_current, net_current - electron_current
+
+
 def run_stage(
     config: OptimizationConfig,
     case: PlasmaEvaluation,
@@ -459,7 +726,7 @@ def run_stage(
     input_field = np.asarray([field.value_V_m(float(value)) for value in dust_z])
     payload = {
         "config": {
-            **asdict(config),
+            **config_payload(config),
             "output_dir": str(config.output_dir),
             "experimental_force_csv": str(config.experimental_force_csv),
         },
@@ -531,6 +798,7 @@ def run_stage(
             radius_m=config.dust_radius_m,
             initial_charge_C=float(charge),
             charge_mode="self_consistent",
+            electron_sticking_probability=case.electron_sticking_probability,
         )
         for position, charge in zip(geometry.simulation_positions_m, initial_charges)
     ]
@@ -551,7 +819,11 @@ def run_stage(
         output_prefix=prefix,
         planes=config.diagnostic_planes,
     )
-    print(f"running {case.name}, stage {iteration}/6, Mach={mach:.6g}", flush=True)
+    print(
+        f"running {case.name}, stage {iteration}/{config.inner_iterations}, "
+        f"Mach={mach:.6g}",
+        flush=True,
+    )
     engine = OpenDustJAX(
         plasma,
         production,
@@ -568,31 +840,13 @@ def run_stage(
     summary = grid_workflow.summarize_result(
         result, burn_in_step, dt_s, input_field, config
     )
-    next_fit = fit_required_field_constrained(
-        dust_z,
-        summary["required_field_sim_V_m"],
-        geometry.height_m,
-        2,
-        active_z_min_m=geometry.quadratic_z_min_m,
-        active_z_max_m=geometry.quadratic_z_max_m,
-        minimum_vertex_z_m=geometry.chain_midpoint_z_m,
-    )
-    next_field = next_fit.field.to_simulation(
-        geometry.height_m,
-        z_min_m=geometry.quadratic_z_min_m,
-        z_max_m=geometry.quadratic_z_max_m,
-        minimum_vertex_z_m=geometry.chain_midpoint_z_m,
-    )
-    next_values = np.asarray([next_field.value_V_m(float(value)) for value in dust_z])
-    relative_field_change = float(
-        np.max(
-            np.abs(next_values - input_field)
-            / np.maximum(np.abs(input_field), np.finfo(float).tiny)
-        )
-    )
     orbit = np.asarray(result.dust_orbit_forces_N)
     collection = np.asarray(result.dust_collection_forces_N)
     dust_dust = np.asarray(result.dust_dust_forces_N)
+    charge_history = np.asarray(result.dust_charges_C)
+    electron_current, ion_current = _charging_current_histories(
+        charge_history, dt_s, config, case
+    )
     arrays = {
         **summary,
         "particle_ids": geometry.particle_ids,
@@ -600,7 +854,9 @@ def run_stage(
         "simulation_positions_m": geometry.simulation_positions_m,
         "input_field_sim_V_m": input_field,
         "times_s": np.asarray(result.times_s),
-        "charge_history_C": np.asarray(result.dust_charges_C),
+        "charge_history_C": charge_history,
+        "electron_charging_current_A": electron_current,
+        "ion_charging_current_A": ion_current,
         "orbit_force_history_N": orbit,
         "collection_force_history_N": collection,
         "dust_dust_force_history_N": dust_dust,
@@ -612,13 +868,53 @@ def run_stage(
         "background_axial_flux_m2_s": background.axial_flux_m2_s,
         "background_axial_velocity_m_s": background.axial_velocity_m_s,
     }
+    if config.vertical_mode:
+        next_field, next_update, _, _ = _relaxed_next_field(
+            config,
+            case,
+            geometry,
+            iteration,
+            field,
+            payload,
+            arrays,
+        )
+        next_fit_value = next_update["target_fit"]
+        next_relaxation = float(next_update["relaxation"])
+    else:
+        next_fit = fit_required_field_constrained(
+            dust_z,
+            summary["required_field_sim_V_m"],
+            geometry.height_m,
+            2,
+            active_z_min_m=geometry.quadratic_z_min_m,
+            active_z_max_m=geometry.quadratic_z_max_m,
+            minimum_vertex_z_m=geometry.chain_midpoint_z_m,
+        )
+        next_field = next_fit.field.to_simulation(
+            geometry.height_m,
+            z_min_m=geometry.quadratic_z_min_m,
+            z_max_m=geometry.quadratic_z_max_m,
+            minimum_vertex_z_m=geometry.chain_midpoint_z_m,
+        )
+        next_fit_value = asdict(next_fit)
+        next_update = None
+        next_relaxation = 1.0
+    next_values = np.asarray([next_field.value_V_m(float(value)) for value in dust_z])
+    relative_field_change = float(
+        np.max(
+            np.abs(next_values - input_field)
+            / np.maximum(np.abs(input_field), np.finfo(float).tiny)
+        )
+    )
     metadata = {
         "status": "complete",
         "fingerprint": fingerprint,
         **payload,
         "applied_fit": applied_fit,
-        "next_quadratic_fit": asdict(next_fit),
+        "next_quadratic_fit": next_fit_value,
         "next_simulation_field": asdict(next_field),
+        "next_field_update": next_update,
+        "next_field_relaxation": next_relaxation,
         "relative_field_change": relative_field_change,
         "stage_duration_s": time.monotonic() - started,
         "screening_length_m": geometry.screening_length_m,
@@ -650,7 +946,8 @@ def run_stage(
     }
     save_iteration_artifact(prefix, arrays, metadata)
     print(
-        f"completed {case.name} stage {iteration}/6 in {metadata['stage_duration_s']:.1f} s; "
+        f"completed {case.name} stage {iteration}/{config.inner_iterations} "
+        f"in {metadata['stage_duration_s']:.1f} s; "
         f"max dE/E={relative_field_change:.3%}",
         flush=True,
     )
@@ -661,9 +958,39 @@ def run_evaluation(
     config: OptimizationConfig, case: PlasmaEvaluation
 ) -> tuple[OptimizationGeometry, Path]:
     geometry = build_geometry(config, case)
+    consecutive = 0
+    final_iteration = config.inner_iterations
+    converged = not config.vertical_mode
     for iteration in range(1, config.inner_iterations + 1):
-        run_stage(config, case, geometry, iteration)
-    return geometry, artifact_prefix(config, case, config.inner_iterations)
+        prefix = run_stage(config, case, geometry, iteration)
+        metadata, _ = read_stage(prefix)
+        if config.vertical_mode and iteration >= config.minimum_inner_iterations:
+            if metadata["relative_field_change"] < config.field_convergence_tolerance:
+                consecutive += 1
+            else:
+                consecutive = 0
+            if consecutive >= config.field_convergence_consecutive:
+                final_iteration = iteration
+                converged = True
+                break
+    manifest = {
+        "status": "complete",
+        "case": asdict(case),
+        "final_iteration": final_iteration,
+        "field_converged": converged,
+        "consecutive_converged_updates": consecutive,
+        "maximum_inner_iterations": config.inner_iterations,
+    }
+    atomic_write_json(evaluation_directory(config, case) / "evaluation_manifest.json", manifest)
+    return geometry, artifact_prefix(config, case, final_iteration)
+
+
+def final_stage_prefix(config: OptimizationConfig, case: PlasmaEvaluation) -> Path:
+    manifest_path = evaluation_directory(config, case) / "evaluation_manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return artifact_prefix(config, case, int(manifest["final_iteration"]))
+    return artifact_prefix(config, case, config.inner_iterations)
 
 
 def atomic_write_json(path: Path, value: Any) -> None:
@@ -683,8 +1010,10 @@ __all__ = [
     "atomic_write_json",
     "build_geometry",
     "constant_field_for_mach",
+    "config_payload",
     "evaluation_case",
     "evaluation_directory",
+    "final_stage_prefix",
     "load_config",
     "read_stage",
     "run_evaluation",

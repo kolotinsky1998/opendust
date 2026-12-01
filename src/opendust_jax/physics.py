@@ -222,13 +222,15 @@ def update_dust_charges_C(
     ion_mass_kg: float,
     flow_speed_m_s: float,
     dt_s: float,
+    electron_sticking_probability: jax.Array | float = 1.0,
 ) -> jax.Array:
     """Update fixed(0), OML(1), and self-consistent(2) dust charges."""
     electron_flux = electron_flux_m2_s(
         charges_C, radii_m, density_m3, electron_temperature_K
     )
     area = 4.0 * jnp.pi * radii_m * radii_m
-    electron_delta = -ELEMENTARY_CHARGE_C * electron_flux * area * dt_s
+    sticking = jnp.asarray(electron_sticking_probability)
+    electron_delta = -ELEMENTARY_CHARGE_C * sticking * electron_flux * area * dt_s
     ion_flux = shifted_oml_ion_flux_m2_s(
         charges_C,
         radii_m,
