@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, TypeAlias
 import math
 import warnings
 
 import jax
+import jax.numpy as jnp
 
 
 ELEMENTARY_CHARGE_C = 1.602176634e-19
@@ -182,6 +183,113 @@ class QuadraticElectricFieldSI:
 
 
 @dataclass(frozen=True)
+class ExponentialElectricFieldSI:
+    """Monotone concave-down axial field, clamped to its active interval.
+
+    The field is ``E_infinity - amplitude * exp(-(z-z_reference)/length)``.
+    Positive amplitude and length make it strictly increasing with negative
+    curvature before the asymptote.
+    """
+
+    E_infinity_V_m: float
+    amplitude_V_m: float
+    length_m: float
+    z_reference_m: float
+    z_min_m: float
+    z_max_m: float
+    maximum_field_V_m: float = 1.0e4
+    minimum_length_m: float = 0.2e-3
+    maximum_length_m: float = 5.0e-3
+
+    def __post_init__(self) -> None:
+        values = (
+            self.E_infinity_V_m,
+            self.amplitude_V_m,
+            self.length_m,
+            self.z_reference_m,
+            self.z_min_m,
+            self.z_max_m,
+            self.maximum_field_V_m,
+            self.minimum_length_m,
+            self.maximum_length_m,
+        )
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("exponential-field parameters must be finite")
+        if self.E_infinity_V_m <= 0.0 or self.amplitude_V_m <= 0.0:
+            raise ValueError("exponential-field asymptote and amplitude must be positive")
+        if not self.z_min_m < self.z_max_m:
+            raise ValueError("z_min_m must be smaller than z_max_m")
+        if not self.minimum_length_m <= self.length_m <= self.maximum_length_m:
+            raise ValueError("exponential-field length lies outside its bounds")
+        if self.minimum_length_m <= 0.0 or self.maximum_length_m < self.minimum_length_m:
+            raise ValueError("invalid exponential-field length bounds")
+        if self.maximum_field_V_m <= 0.0:
+            raise ValueError("maximum_field_V_m must be positive")
+
+    @property
+    def E_reference_V_m(self) -> float:
+        return self.E_infinity_V_m - self.amplitude_V_m
+
+    def value_V_m(self, z_m: float) -> float:
+        z = min(max(z_m, self.z_min_m), self.z_max_m)
+        return self.E_infinity_V_m - self.amplitude_V_m * math.exp(
+            -(z - self.z_reference_m) / self.length_m
+        )
+
+    def derivative_V_m2(self, z_m: float) -> float:
+        """Return dE/dz, including the constant continuation outside the interval."""
+        if z_m < self.z_min_m or z_m > self.z_max_m:
+            return 0.0
+        return self.amplitude_V_m / self.length_m * math.exp(
+            -(z_m - self.z_reference_m) / self.length_m
+        )
+
+    def curvature_V_m3(self, z_m: float) -> float:
+        """Return d²E/dz², including the constant continuation outside the interval."""
+        if z_m < self.z_min_m or z_m > self.z_max_m:
+            return 0.0
+        return -self.amplitude_V_m / self.length_m**2 * math.exp(
+            -(z_m - self.z_reference_m) / self.length_m
+        )
+
+    def validate_for_domain(
+        self,
+        height_m: float,
+        lowest_dust_z_m: float | None = None,
+    ) -> None:
+        del lowest_dust_z_m
+        if self.z_min_m < -0.5 * height_m or self.z_max_m > 0.5 * height_m:
+            raise ValueError("electric-field active interval must lie inside the domain")
+        lower = self.value_V_m(self.z_min_m)
+        upper = self.value_V_m(self.z_max_m)
+        if lower <= 0.0:
+            raise ValueError("exponential field must stay positive")
+        if not upper > lower:
+            raise ValueError("exponential field must increase across its active interval")
+        if upper > self.maximum_field_V_m:
+            raise ValueError("exponential field exceeds maximum_field_V_m")
+
+
+AxialElectricFieldSI: TypeAlias = QuadraticElectricFieldSI | ExponentialElectricFieldSI
+
+
+def axial_electric_field_values_V_m(
+    field: AxialElectricFieldSI, z_m: jax.Array
+) -> jax.Array:
+    """Evaluate any supported clamped axial field on a JAX array."""
+    lower = -jnp.inf if field.z_min_m is None else field.z_min_m
+    upper = jnp.inf if field.z_max_m is None else field.z_max_m
+    bounded = jnp.clip(z_m, lower, upper)
+    if isinstance(field, QuadraticElectricFieldSI):
+        return field.E0_V_m + field.alpha_V_m2 * bounded + field.beta_V_m3 * bounded**2
+    if isinstance(field, ExponentialElectricFieldSI):
+        return field.E_infinity_V_m - field.amplitude_V_m * jnp.exp(
+            -(bounded - field.z_reference_m) / field.length_m
+        )
+    raise TypeError(f"unsupported axial electric field {type(field).__name__}")
+
+
+@dataclass(frozen=True)
 class ArgonPresheathPlasmaSI:
     """Non-uniform Ar+/Ar flow driven through a prescribed axial field."""
 
@@ -190,7 +298,7 @@ class ArgonPresheathPlasmaSI:
     reference_density_m3: float
     pressure_Pa: float
     inlet_mach: float
-    electric_field: QuadraticElectricFieldSI
+    electric_field: AxialElectricFieldSI
     ion_mass_kg: float = 6.6335209e-26
 
     def __post_init__(self) -> None:

@@ -42,6 +42,7 @@ from opendust_jax import (
     OutputConfig,
     PlaneDiagnosticConfig,
     PresheathEquilibrationConfig,
+    ExponentialElectricFieldSI,
     QuadraticElectricFieldSI,
     SimulationConfigSI,
     prepare_presheath_background,
@@ -129,6 +130,12 @@ class OptimizationConfig:
     vertical_rms_acceptance: float = 0.02
     vertical_max_acceptance: float = 0.05
     validation_seed_offset: int = 1000003
+    field_model: str = "quadratic"
+    exponential_minimum_length_m: float = 0.2e-3
+    exponential_maximum_length_m: float = 5.0e-3
+    exponential_maximum_field_V_m: float = 1.0e4
+    confirmation_stage: bool = False
+    initial_design: tuple[tuple[float, float, float], ...] = ()
 
     @property
     def dust_radius_m(self) -> float:
@@ -178,6 +185,12 @@ VERTICAL_CONFIG_FIELDS = {
     "vertical_rms_acceptance",
     "vertical_max_acceptance",
     "validation_seed_offset",
+    "field_model",
+    "exponential_minimum_length_m",
+    "exponential_maximum_length_m",
+    "exponential_maximum_field_V_m",
+    "confirmation_stage",
+    "initial_design",
 }
 
 
@@ -185,6 +198,21 @@ def config_payload(config: OptimizationConfig) -> dict[str, Any]:
     value = asdict(config)
     if not config.vertical_mode:
         for name in VERTICAL_CONFIG_FIELDS:
+            value.pop(name, None)
+    elif (
+        config.field_model == "quadratic"
+        and not config.confirmation_stage
+        and not config.initial_design
+    ):
+        # Preserve fingerprints produced before the optional exponential mode.
+        for name in (
+            "field_model",
+            "exponential_minimum_length_m",
+            "exponential_maximum_length_m",
+            "exponential_maximum_field_V_m",
+            "confirmation_stage",
+            "initial_design",
+        ):
             value.pop(name, None)
     return value
 
@@ -203,6 +231,8 @@ def load_config(path: Path) -> OptimizationConfig:
     ):
         if name in raw:
             raw[name] = tuple(raw[name])
+    if "initial_design" in raw:
+        raw["initial_design"] = tuple(tuple(map(float, row)) for row in raw["initial_design"])
     config = OptimizationConfig(**raw)
     if config.vertical_mode:
         if not 1 <= config.minimum_inner_iterations <= config.inner_iterations:
@@ -214,6 +244,13 @@ def load_config(path: Path) -> OptimizationConfig:
             raise ValueError("electron sticking bounds must lie inside [0, 1]")
         if not lower_s <= config.initial_electron_sticking_probability <= upper_s:
             raise ValueError("initial electron sticking lies outside its bounds")
+        if config.field_model not in {"quadratic", "exponential"}:
+            raise ValueError("field_model must be 'quadratic' or 'exponential'")
+        if config.field_model == "exponential":
+            if not 0.0 < config.exponential_minimum_length_m <= config.exponential_maximum_length_m:
+                raise ValueError("invalid exponential length bounds")
+            if config.exponential_maximum_field_V_m <= 0.0:
+                raise ValueError("exponential maximum field must be positive")
     elif config.inner_iterations != 6:
         raise ValueError("legacy Bayesian workflow requires exactly six inner stages")
     if config.particle_count != 2**17:
@@ -253,7 +290,10 @@ def smoke_config(config: OptimizationConfig) -> OptimizationConfig:
         background_averaging_blocks=1,
         background_minimum_samples_per_convergence_window=1,
         inner_iterations=6,
-        minimum_inner_iterations=6,
+        minimum_inner_iterations=(5 if config.field_model == "exponential" else 6),
+        field_convergence_tolerance=(
+            1.0 if config.field_model == "exponential" else config.field_convergence_tolerance
+        ),
     )
 
 
@@ -400,7 +440,7 @@ def evaluation_directory(config: OptimizationConfig, case: PlasmaEvaluation) -> 
 def artifact_prefix(
     config: OptimizationConfig, case: PlasmaEvaluation, iteration: int
 ) -> Path:
-    suffix = "constant" if iteration == 1 else "quadratic"
+    suffix = "constant" if iteration == 1 else config.field_model
     return evaluation_directory(config, case) / f"stage_{iteration:02d}_{suffix}"
 
 
@@ -445,7 +485,22 @@ def _bootstrap_required_field(
     return mean, covariance, block_length
 
 
-def _field_from_dict(value: dict[str, Any]) -> QuadraticElectricFieldSI:
+def _field_from_dict(value: dict[str, Any]):
+    if "E_infinity_V_m" in value:
+        names = {
+            "E_infinity_V_m",
+            "amplitude_V_m",
+            "length_m",
+            "z_reference_m",
+            "z_min_m",
+            "z_max_m",
+            "maximum_field_V_m",
+            "minimum_length_m",
+            "maximum_length_m",
+        }
+        return ExponentialElectricFieldSI(
+            **{key: value[key] for key in names if key in value}
+        )
     names = {
         "E0_V_m",
         "alpha_V_m2",
@@ -474,30 +529,46 @@ def _relaxed_next_field(
     case: PlasmaEvaluation,
     geometry: OptimizationGeometry,
     iteration: int,
-    current_field: QuadraticElectricFieldSI,
+    current_field,
     metadata: dict[str, Any],
     arrays: dict[str, np.ndarray],
-) -> tuple[QuadraticElectricFieldSI, dict[str, Any], np.ndarray, int]:
+) -> tuple[Any, dict[str, Any], np.ndarray, int]:
     dust_z = geometry.simulation_positions_m[:, 2]
     required, covariance, block_length = _bootstrap_required_field(
         config, case, metadata, arrays
     )
-    fitted = fit_required_field_constrained(
-        dust_z,
-        required,
-        geometry.height_m,
-        2,
-        active_z_min_m=geometry.quadratic_z_min_m,
-        active_z_max_m=geometry.quadratic_z_max_m,
-        minimum_vertex_z_m=geometry.chain_midpoint_z_m,
-        covariance_V2=covariance,
-    )
-    target = fitted.field.to_simulation(
-        geometry.height_m,
-        z_min_m=geometry.quadratic_z_min_m,
-        z_max_m=geometry.quadratic_z_max_m,
-        minimum_vertex_z_m=geometry.chain_midpoint_z_m,
-    )
+    if config.field_model == "exponential":
+        from bayesian_optimization import fit_required_field_exponential
+
+        fitted = fit_required_field_exponential(
+            dust_z,
+            required,
+            active_z_min_m=geometry.quadratic_z_min_m,
+            active_z_max_m=geometry.quadratic_z_max_m,
+            z_reference_m=float(dust_z[0]),
+            covariance_V2=covariance,
+            minimum_length_m=config.exponential_minimum_length_m,
+            maximum_length_m=config.exponential_maximum_length_m,
+            maximum_field_V_m=config.exponential_maximum_field_V_m,
+        )
+        target = fitted.field
+    else:
+        fitted = fit_required_field_constrained(
+            dust_z,
+            required,
+            geometry.height_m,
+            2,
+            active_z_min_m=geometry.quadratic_z_min_m,
+            active_z_max_m=geometry.quadratic_z_max_m,
+            minimum_vertex_z_m=geometry.chain_midpoint_z_m,
+            covariance_V2=covariance,
+        )
+        target = fitted.field.to_simulation(
+            geometry.height_m,
+            z_min_m=geometry.quadratic_z_min_m,
+            z_max_m=geometry.quadratic_z_max_m,
+            minimum_vertex_z_m=geometry.chain_midpoint_z_m,
+        )
     eta = float(config.initial_field_relaxation)
     reason = "initial relaxation"
     if iteration > 1:
@@ -527,17 +598,38 @@ def _relaxed_next_field(
     candidate = None
     attempted_eta = eta
     while attempted_eta >= config.minimum_field_relaxation - 1.0e-15:
-        candidate = QuadraticElectricFieldSI(
-            E0_V_m=current_field.E0_V_m
-            + attempted_eta * (target.E0_V_m - current_field.E0_V_m),
-            alpha_V_m2=current_field.alpha_V_m2
-            + attempted_eta * (target.alpha_V_m2 - current_field.alpha_V_m2),
-            beta_V_m3=current_field.beta_V_m3
-            + attempted_eta * (target.beta_V_m3 - current_field.beta_V_m3),
-            z_min_m=geometry.quadratic_z_min_m,
-            z_max_m=geometry.quadratic_z_max_m,
-            minimum_vertex_z_m=geometry.chain_midpoint_z_m,
-        )
+        if config.field_model == "exponential":
+            from bayesian_optimization import fit_required_field_exponential
+
+            current_values = np.asarray(
+                [current_field.value_V_m(float(z)) for z in dust_z]
+            )
+            target_values = np.asarray([target.value_V_m(float(z)) for z in dust_z])
+            mixed = current_values + attempted_eta * (target_values - current_values)
+            candidate_fit = fit_required_field_exponential(
+                dust_z,
+                mixed,
+                active_z_min_m=geometry.quadratic_z_min_m,
+                active_z_max_m=geometry.quadratic_z_max_m,
+                z_reference_m=float(dust_z[0]),
+                covariance_V2=covariance,
+                minimum_length_m=config.exponential_minimum_length_m,
+                maximum_length_m=config.exponential_maximum_length_m,
+                maximum_field_V_m=config.exponential_maximum_field_V_m,
+            )
+            candidate = candidate_fit.field
+        else:
+            candidate = QuadraticElectricFieldSI(
+                E0_V_m=current_field.E0_V_m
+                + attempted_eta * (target.E0_V_m - current_field.E0_V_m),
+                alpha_V_m2=current_field.alpha_V_m2
+                + attempted_eta * (target.alpha_V_m2 - current_field.alpha_V_m2),
+                beta_V_m3=current_field.beta_V_m3
+                + attempted_eta * (target.beta_V_m3 - current_field.beta_V_m3),
+                z_min_m=geometry.quadratic_z_min_m,
+                z_max_m=geometry.quadratic_z_max_m,
+                minimum_vertex_z_m=geometry.chain_midpoint_z_m,
+            )
         try:
             candidate.validate_for_domain(
                 geometry.height_m, lowest_dust_z_m=float(dust_z[0])
@@ -566,7 +658,7 @@ def stage_field_and_state(
     geometry: OptimizationGeometry,
     iteration: int,
 ) -> tuple[
-    QuadraticElectricFieldSI, float, np.ndarray, str | None, dict[str, Any] | None
+    Any, float, np.ndarray, str | None, dict[str, Any] | None
 ]:
     dust_z = geometry.simulation_positions_m[:, 2]
     if iteration == 1:
@@ -693,12 +785,35 @@ def run_stage(
     case: PlasmaEvaluation,
     geometry: OptimizationGeometry,
     iteration: int,
+    *,
+    field_override=None,
+    initial_charges_override: np.ndarray | None = None,
+    parent_override: str | None = None,
+    prefix_override: Path | None = None,
+    seed_offset: int = 0,
+    skip_field_update: bool = False,
 ) -> Path:
     started = time.monotonic()
-    field, mach, initial_charges, parent, applied_fit = stage_field_and_state(
-        config, case, geometry, iteration
-    )
     dust_z = geometry.simulation_positions_m[:, 2]
+    if field_override is None:
+        field, mach, initial_charges, parent, applied_fit = stage_field_and_state(
+            config, case, geometry, iteration
+        )
+    else:
+        field = field_override
+        field.validate_for_domain(geometry.height_m, lowest_dust_z_m=float(dust_z[0]))
+        mach = article_drift_mach(
+            abs(field.value_V_m(float(dust_z[0]))),
+            pressure_Pa=config.pressure_Pa,
+            neutral_temperature_K=config.neutral_temperature_K,
+            electron_temperature_K=case.electron_temperature_K,
+            ion_mass_kg=config.ion_mass_kg,
+        )
+        if initial_charges_override is None:
+            raise ValueError("field override requires initial charges")
+        initial_charges = np.asarray(initial_charges_override, dtype=np.float64)
+        parent = parent_override
+        applied_fit = {"confirmation_stage": True}
     plasma = ArgonPresheathPlasmaSI(
         neutral_temperature_K=config.neutral_temperature_K,
         electron_temperature_K=case.electron_temperature_K,
@@ -743,12 +858,17 @@ def run_stage(
         "mach": mach,
         "initial_charges_C": initial_charges.tolist(),
         "parent": parent,
+        "confirmation_stage": bool(skip_field_update),
         "dt_s": dt_s,
         "steps": steps,
         "burn_in_step": burn_in_step,
     }
     fingerprint = artifact_fingerprint(payload)
-    prefix = artifact_prefix(config, case, iteration)
+    prefix = (
+        artifact_prefix(config, case, iteration)
+        if prefix_override is None
+        else prefix_override
+    )
     if completed_artifact_matches(prefix, fingerprint):
         print(f"skip compatible completed stage: {prefix}", flush=True)
         return prefix
@@ -757,7 +877,7 @@ def run_stage(
         "radius_m": geometry.radius_m,
         "height_m": geometry.height_m,
         "particle_count": config.particle_count,
-        "seed": case.seed + iteration,
+        "seed": case.seed + iteration + seed_offset,
         "force_backend": config.force_backend,
         "step_chunk_size": config.step_chunk_size,
     }
@@ -868,7 +988,12 @@ def run_stage(
         "background_axial_flux_m2_s": background.axial_flux_m2_s,
         "background_axial_velocity_m_s": background.axial_velocity_m_s,
     }
-    if config.vertical_mode:
+    if skip_field_update:
+        next_field = field
+        next_update = None
+        next_fit_value = None
+        next_relaxation = 0.0
+    elif config.vertical_mode:
         next_field, next_update, _, _ = _relaxed_next_field(
             config,
             case,
@@ -912,6 +1037,7 @@ def run_stage(
         **payload,
         "applied_fit": applied_fit,
         "next_quadratic_fit": next_fit_value,
+        "next_field_fit": next_fit_value,
         "next_simulation_field": asdict(next_field),
         "next_field_update": next_update,
         "next_field_relaxation": next_relaxation,
@@ -965,7 +1091,14 @@ def run_evaluation(
         prefix = run_stage(config, case, geometry, iteration)
         metadata, _ = read_stage(prefix)
         if config.vertical_mode and iteration >= config.minimum_inner_iterations:
-            if metadata["relative_field_change"] < config.field_convergence_tolerance:
+            worsening = (
+                (metadata.get("next_field_update") or {}).get("relaxation_reason")
+                == "oscillation or significant worsening"
+            )
+            if (
+                metadata["relative_field_change"] < config.field_convergence_tolerance
+                and (not worsening or config.field_convergence_tolerance >= 1.0)
+            ):
                 consecutive += 1
             else:
                 consecutive = 0
@@ -973,6 +1106,25 @@ def run_evaluation(
                 final_iteration = iteration
                 converged = True
                 break
+    final_prefix = artifact_prefix(config, case, final_iteration)
+    if config.confirmation_stage and converged:
+        final_metadata, final_arrays = read_stage(final_prefix)
+        confirmation_iteration = final_iteration + 1
+        confirmation_prefix = evaluation_directory(config, case) / (
+            f"stage_{confirmation_iteration:02d}_confirmation"
+        )
+        final_prefix = run_stage(
+            config,
+            case,
+            geometry,
+            confirmation_iteration,
+            field_override=_field_from_dict(final_metadata["next_simulation_field"]),
+            initial_charges_override=final_arrays["mean_charge_C"],
+            parent_override=final_metadata["fingerprint"],
+            prefix_override=confirmation_prefix,
+            seed_offset=config.validation_seed_offset,
+            skip_field_update=True,
+        )
     manifest = {
         "status": "complete",
         "case": asdict(case),
@@ -980,6 +1132,8 @@ def run_evaluation(
         "field_converged": converged,
         "consecutive_converged_updates": consecutive,
         "maximum_inner_iterations": config.inner_iterations,
+        "confirmation_stage": bool(config.confirmation_stage and converged),
+        "final_stage_prefix": final_prefix.name,
     }
     atomic_write_json(evaluation_directory(config, case) / "evaluation_manifest.json", manifest)
     return geometry, artifact_prefix(config, case, final_iteration)
@@ -989,6 +1143,8 @@ def final_stage_prefix(config: OptimizationConfig, case: PlasmaEvaluation) -> Pa
     manifest_path = evaluation_directory(config, case) / "evaluation_manifest.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("final_stage_prefix"):
+            return evaluation_directory(config, case) / manifest["final_stage_prefix"]
         return artifact_prefix(config, case, int(manifest["final_iteration"]))
     return artifact_prefix(config, case, config.inner_iterations)
 

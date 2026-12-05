@@ -7,6 +7,10 @@ import pytest
 import jax.numpy as jnp
 
 from opendust_jax.physics import update_dust_charges_C
+from opendust_jax import (
+    ExponentialElectricFieldSI,
+    axial_electric_field_values_V_m,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_DIR = REPO_ROOT / "examples" / "ChainRotationBayesianOptimization"
@@ -25,6 +29,9 @@ if str(EXAMPLE_DIR) not in sys.path:
     sys.path.insert(0, str(EXAMPLE_DIR))
 bo = load_module("chain_rotation_bo_statistics", "bayesian_optimization.py")
 simulation = load_module("chain_rotation_bo_simulation", "simulation.py")
+local_runner = load_module(
+    "chain_rotation_local_exponential", "run_local_exponential_optimization.py"
+)
 
 
 def config():
@@ -63,6 +70,81 @@ def test_vertical_configuration_extends_legacy_workflow_without_changing_it():
     case = simulation.evaluation_case(vertical, 0, 5.0, 1.0e14)
     assert case.electron_sticking_probability == 1.0
     assert case.name.endswith("_se_1")
+
+
+def test_local_exponential_configuration_and_initial_design():
+    value = simulation.load_config(
+        EXAMPLE_DIR / "local_exponential_optimization_config.json"
+    )
+    assert value.field_model == "exponential"
+    assert value.temperature_bounds_eV == (4.0, 4.4)
+    assert value.density_bounds_m3 == (2.4e14, 4.2e14)
+    assert value.electron_sticking_bounds == (0.85, 1.0)
+    assert value.confirmation_stage
+    design = local_runner.initial_design(value)
+    assert len(design) == 8
+    assert design[0] == pytest.approx((4.16989, 3.817201e14, 0.933916))
+    assert design[1] == pytest.approx((4.24647, 2.805089e14, 1.0))
+    assert design[2] == pytest.approx(
+        (
+            0.5 * (design[0][0] + design[1][0]),
+            np.sqrt(design[0][1] * design[1][1]),
+            0.5 * (design[0][2] + design[1][2]),
+        ),
+        rel=2.0e-6,
+    )
+    assert all(4.0 <= row[0] <= 4.4 for row in design)
+    assert all(2.4e14 <= row[1] <= 4.2e14 for row in design)
+    assert all(0.85 <= row[2] <= 1.0 for row in design)
+
+
+def test_exponential_field_is_clamped_monotone_and_matches_jax_dispatch():
+    field = ExponentialElectricFieldSI(
+        E_infinity_V_m=4200.0,
+        amplitude_V_m=900.0,
+        length_m=1.0e-3,
+        z_reference_m=-2.0e-3,
+        z_min_m=-2.5e-3,
+        z_max_m=1.0e-3,
+    )
+    field.validate_for_domain(8.0e-3)
+    z = np.linspace(field.z_min_m, field.z_max_m, 31)
+    values = np.asarray(axial_electric_field_values_V_m(field, jnp.asarray(z)))
+    np.testing.assert_allclose(values, [field.value_V_m(float(item)) for item in z])
+    assert np.all(np.diff(values) > 0.0)
+    assert np.all(np.diff(values, n=2) < 0.0)
+    assert field.derivative_V_m2(field.z_reference_m) > 0.0
+    assert field.curvature_V_m3(field.z_reference_m) < 0.0
+    assert field.derivative_V_m2(field.z_min_m - 1.0e-6) == 0.0
+    assert field.curvature_V_m3(field.z_max_m + 1.0e-6) == 0.0
+    assert field.value_V_m(-1.0) == pytest.approx(field.value_V_m(field.z_min_m))
+    assert field.value_V_m(1.0) == pytest.approx(field.value_V_m(field.z_max_m))
+
+
+def test_gls_exponential_fit_recovers_synthetic_field():
+    expected = ExponentialElectricFieldSI(
+        E_infinity_V_m=3900.0,
+        amplitude_V_m=700.0,
+        length_m=0.9e-3,
+        z_reference_m=-2.0e-3,
+        z_min_m=-2.5e-3,
+        z_max_m=1.0e-3,
+    )
+    z = np.linspace(-2.0e-3, 0.4e-3, 8)
+    target = np.asarray([expected.value_V_m(float(item)) for item in z])
+    covariance = np.full((8, 8), 4.0)
+    np.fill_diagonal(covariance, 25.0)
+    fitted = bo.fit_required_field_exponential(
+        z,
+        target,
+        active_z_min_m=expected.z_min_m,
+        active_z_max_m=expected.z_max_m,
+        z_reference_m=expected.z_reference_m,
+        covariance_V2=covariance,
+    )
+    predicted = np.asarray([fitted.field.value_V_m(float(item)) for item in z])
+    np.testing.assert_allclose(predicted, target, rtol=2e-3)
+    assert fitted.field.length_m == pytest.approx(expected.length_m, rel=0.08)
 
 
 def test_electron_sticking_scales_only_electron_charge_increment():
@@ -238,6 +320,70 @@ def test_vertical_objective_uses_total_force_uncertainty_and_exact_weight():
     assert result.value == pytest.approx(
         (result.tangential_component + result.normal_component + result.vertical_component) / 3
     )
+    expected_physical = 0.5 * np.mean(
+        (np.mean(vertical, axis=0) / (0.02 * weight)) ** 2
+    )
+    assert result.vertical_physical_component == pytest.approx(expected_physical)
+    assert result.horizontal_component == pytest.approx(
+        0.5 * (result.tangential_component + result.normal_component)
+    )
+
+
+def test_physical_vertical_score_does_not_reward_larger_sem():
+    experiment = bo.load_experimental_forces(config().experimental_force_csv)
+    samples = 240
+    force = np.zeros((samples, 8, 3))
+    charge = np.full((samples, 8), -3.0e-15)
+    weight = 8.86e-12
+    pattern = np.tile(np.asarray([-1.0, 1.0])[:, None], (samples // 2, 8))
+    low_noise = 0.03 * weight + 0.002 * weight * pattern
+    high_noise = 0.03 * weight + 0.02 * weight * pattern
+    low = bo.evaluate_force_objective(
+        force,
+        charge,
+        experiment,
+        vertical_force_history_N=low_noise,
+        dust_weight_N=weight,
+        bootstrap_replicates=64,
+        seed=11,
+    )
+    high = bo.evaluate_force_objective(
+        force,
+        charge,
+        experiment,
+        vertical_force_history_N=high_noise,
+        dust_weight_N=weight,
+        bootstrap_replicates=64,
+        seed=11,
+    )
+    assert low.vertical_physical_component == pytest.approx(
+        high.vertical_physical_component, rel=1e-12
+    )
+    assert low.vertical_component > high.vertical_component
+
+
+def test_constrained_acquisition_switches_between_feasibility_and_objective():
+    x = np.asarray([[0.0, 0.0, 0.0], [0.3, 0.4, 0.5], [0.8, 0.7, 0.9], [1.0, 1.0, 1.0]])
+    noise = np.full(4, 0.02)
+    objective = bo.HeteroscedasticGP().fit(x, np.asarray([3.0, 2.0, 1.0, 1.5]), noise)
+    rms = bo.HeteroscedasticGP().fit(x, np.log([0.05, 0.025, 0.015, 0.03]), noise)
+    maximum = bo.HeteroscedasticGP().fit(x, np.log([0.1, 0.06, 0.04, 0.07]), noise)
+    for incumbent in (None, 1.0):
+        point, acquisition, improvement, feasibility = bo.propose_constrained_noisy_expected_improvement(
+            objective,
+            rms,
+            maximum,
+            incumbent,
+            rms_limit=0.02,
+            maximum_limit=0.05,
+            seed=77,
+            candidate_count=64,
+            fantasies=16,
+        )
+        assert point.shape == (3,)
+        assert acquisition >= 0.0
+        assert 0.0 <= improvement <= 1.0
+        assert 0.0 <= feasibility <= 1.0
 
 
 def test_parameter_transform_is_logarithmic_in_density_and_roundtrips():
@@ -304,6 +450,17 @@ def test_vertical_slurm_is_single_rocky_seven_day_gpu_job():
     assert "#SBATCH --array" not in text
 
 
+def test_local_exponential_slurm_is_single_rocky_seven_day_gpu_job():
+    text = (EXAMPLE_DIR / "slurm_local_exponential_optimization.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "#SBATCH --partition=rocky" in text
+    assert "#SBATCH --account=proj_1827" in text
+    assert "#SBATCH --gres=gpu:1" in text
+    assert "#SBATCH --time=7-00:00:00" in text
+    assert "#SBATCH --array" not in text
+
+
 def test_postprocessing_declares_complete_png_pdf_report_set():
     text = (EXAMPLE_DIR / "postprocess.py").read_text(encoding="utf-8")
     for stem in (
@@ -319,3 +476,19 @@ def test_postprocessing_declares_complete_png_pdf_report_set():
     assert 'f"{stem}.pdf"' in text
     assert "vertical_optimization_diagnostics" in text
     assert "validation_comparison" in text
+
+
+def test_local_exponential_postprocessing_declares_complete_report_set():
+    text = (EXAMPLE_DIR / "postprocess_local_exponential.py").read_text(
+        encoding="utf-8"
+    )
+    for stem in (
+        "local_search_trajectory",
+        "gp_local_exponential_slices",
+        "constrained_optimization_diagnostics",
+        "best_force_comparison",
+        "best_exponential_field_and_convergence",
+        "anchors_42_52_vs_best",
+    ):
+        assert stem in text
+    assert 'for extension in ("png", "pdf")' in text

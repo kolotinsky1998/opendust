@@ -38,6 +38,59 @@ R = maximum centered particle radius + 1.5 lambda_De
 There is no minimum `8 lambda_De` height. The quadratic maximum must be after
 the midpoint of the dust chain and inside the active quadratic interval.
 
+## Local exponential-field optimization
+
+`local_exponential_optimization_config.json` defines a separate constrained
+search around the former evaluations 42 and 52.  It writes only to
+`results_exponential_local/` and does not reuse their objective values.  The
+three search coordinates are
+
+```text
+4.0 <= Te <= 4.4 eV
+2.4e14 <= n0 <= 4.2e14 m^-3  (logarithmic GP coordinate)
+0.85 <= se <= 1.0
+```
+
+The axial field is positive, increasing, and concave down:
+
+```text
+E(z) = E_infinity - A exp(-(z-z_reference)/L),  0.2 mm <= L <= 5 mm
+```
+
+It is clamped to constant endpoint values outside the same active interval as
+the quadratic workflow.  Each converged point receives one additional frozen-
+field confirmation stage with an independent seed.  The outer optimizer uses
+the horizontal force score as its objective and treats RMS vertical imbalance
+below 2% of `mg` and maximum imbalance below 5% of `mg` as probabilistic
+constraints.  The old SEM-normalized vertical score remains diagnostic only.
+
+Submit or resume this mode with:
+
+```bash
+cd /home/avtimofeev/developing_opendust/opendust
+module load cuda/12.9
+source /path/to/environment/bin/activate
+python -m pip install -e .
+cd examples/ChainRotationBayesianOptimization
+export OPENDUST_PYTHON="$(command -v python)"
+./submit_local_exponential_optimization.sh
+```
+
+No CUDA pair-force rebuild is required for this Python-only field model unless
+the checkout, CUDA/JAX environment, or GPU architecture also changed.  The job
+uses one `rocky` GPU for at most seven days and runs
+`postprocess_local_exponential.py` after optimization.
+
+Before submitting, the complete local workflow can be exercised on CPU with:
+
+```bash
+JAX_PLATFORMS=cpu python run_local_exponential_optimization.py --smoke
+MPLBACKEND=Agg python postprocess_local_exponential.py --smoke
+```
+
+Smoke artifacts are isolated in `results_exponential_local/smoke/`; production
+checkpoints are therefore neither read nor overwritten.
+
 ## Local inspection and smoke run
 
 ```bash

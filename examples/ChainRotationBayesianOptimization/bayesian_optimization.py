@@ -10,6 +10,8 @@ from pathlib import Path
 import numpy as np
 from scipy import linalg, optimize, special, stats
 
+from opendust_jax import ExponentialElectricFieldSI
+
 REQUIRED_EXPERIMENT_COLUMNS = (
     "particle_id",
     "x_m",
@@ -63,6 +65,20 @@ class ObjectiveResult:
     vertical_max_abs_over_weight: float
     vertical_ci_contains_zero: bool
     force_rows: tuple[dict[str, float | int], ...]
+    horizontal_component: float
+    horizontal_variance: float
+    vertical_physical_component: float
+    vertical_physical_variance: float
+    vertical_rms_variance: float
+    vertical_maximum_variance: float
+
+
+@dataclass(frozen=True)
+class ExponentialFieldFit:
+    field: ExponentialElectricFieldSI
+    residual_sum_squares: float
+    optimizer_success: bool
+    optimizer_message: str
 
 
 def load_experimental_forces(path: Path) -> ExperimentalForces:
@@ -203,6 +219,96 @@ def fit_radial_gradient(
     return gradient, variance
 
 
+def fit_required_field_exponential(
+    z_m: np.ndarray,
+    required_field_V_m: np.ndarray,
+    *,
+    active_z_min_m: float,
+    active_z_max_m: float,
+    z_reference_m: float,
+    covariance_V2: np.ndarray | None = None,
+    minimum_length_m: float = 0.2e-3,
+    maximum_length_m: float = 5.0e-3,
+    maximum_field_V_m: float = 1.0e4,
+) -> ExponentialFieldFit:
+    """Fit a positive, increasing, concave-down clamped exponential field."""
+    z = np.asarray(z_m, dtype=np.float64)
+    target = np.asarray(required_field_V_m, dtype=np.float64)
+    if z.ndim != 1 or z.shape != target.shape or len(z) < 3:
+        raise ValueError("exponential field fit requires matching 1D arrays")
+    if not active_z_min_m < z_reference_m < active_z_max_m:
+        raise ValueError("z_reference_m must lie inside the active interval")
+    if not 0.0 < minimum_length_m <= maximum_length_m:
+        raise ValueError("invalid exponential length bounds")
+    if not np.all(np.isfinite(z)) or not np.all(np.isfinite(target)):
+        raise ValueError("exponential field fit inputs must be finite")
+    precision = np.eye(len(z))
+    if covariance_V2 is not None:
+        covariance = np.asarray(covariance_V2, dtype=np.float64)
+        if covariance.shape != (len(z), len(z)) or not np.all(np.isfinite(covariance)):
+            raise ValueError("field covariance must be finite with shape (n,n)")
+        covariance = 0.5 * (covariance + covariance.T)
+        scale = max(float(np.max(np.diag(covariance))), np.finfo(float).tiny)
+        covariance.flat[:: len(covariance) + 1] += 1.0e-9 * scale
+        precision = np.linalg.pinv(covariance, rcond=1.0e-10)
+
+    def unpack(parameters: np.ndarray) -> ExponentialElectricFieldSI:
+        lower_value, upper_value, log_length = map(float, parameters)
+        length = math.exp(log_length)
+        f_min = math.exp(-(active_z_min_m - z_reference_m) / length)
+        f_max = math.exp(-(active_z_max_m - z_reference_m) / length)
+        amplitude = (upper_value - lower_value) / (f_min - f_max)
+        asymptote = lower_value + amplitude * f_min
+        return ExponentialElectricFieldSI(
+            E_infinity_V_m=asymptote,
+            amplitude_V_m=amplitude,
+            length_m=length,
+            z_reference_m=z_reference_m,
+            z_min_m=active_z_min_m,
+            z_max_m=active_z_max_m,
+            maximum_field_V_m=maximum_field_V_m,
+            minimum_length_m=minimum_length_m,
+            maximum_length_m=maximum_length_m,
+        )
+
+    def residual(parameters: np.ndarray) -> float:
+        try:
+            field = unpack(parameters)
+            predicted = np.asarray([field.value_V_m(float(value)) for value in z])
+        except (ValueError, OverflowError):
+            return 1.0e100
+        error = predicted - target
+        return float(error @ precision @ error)
+
+    low = max(1.0, min(float(np.min(target)), 0.9 * maximum_field_V_m))
+    high = min(max(float(np.max(target)), low + 1.0), maximum_field_V_m)
+    initial = np.asarray([low, high, math.log(1.0e-3)])
+    epsilon = max(1.0e-3, 1.0e-7 * maximum_field_V_m)
+    result = optimize.minimize(
+        residual,
+        initial,
+        method="SLSQP",
+        bounds=(
+            (epsilon, maximum_field_V_m - epsilon),
+            (2.0 * epsilon, maximum_field_V_m),
+            (math.log(minimum_length_m), math.log(maximum_length_m)),
+        ),
+        constraints=({"type": "ineq", "fun": lambda p: p[1] - p[0] - epsilon},),
+        options={"maxiter": 1000, "ftol": 1.0e-11},
+    )
+    parameters = result.x if result.success and np.all(np.isfinite(result.x)) else initial
+    field = unpack(parameters)
+    field.validate_for_domain(
+        max(abs(active_z_min_m), abs(active_z_max_m)) * 2.0 + 1.0e-12
+    )
+    return ExponentialFieldFit(
+        field=field,
+        residual_sum_squares=residual(parameters),
+        optimizer_success=bool(result.success),
+        optimizer_message=str(result.message),
+    )
+
+
 def evaluate_force_objective(
     force_history_N: np.ndarray,
     charge_history_C: np.ndarray,
@@ -306,6 +412,10 @@ def evaluate_force_objective(
         experiment.normal_force_N + experimental_standard * experiment.normal_sigma_N
     )
     objectives = np.empty(bootstrap_replicates)
+    horizontal_objectives = np.empty(bootstrap_replicates)
+    physical_vertical_objectives = np.zeros(bootstrap_replicates)
+    vertical_rms_bootstrap = np.zeros(bootstrap_replicates)
+    vertical_maximum_bootstrap = np.zeros(bootstrap_replicates)
     gradients = np.empty(bootstrap_replicates)
     for index in range(bootstrap_replicates):
         replicate_gradient, replicate_normal_variance = fit_radial_gradient(
@@ -335,6 +445,12 @@ def evaluate_force_objective(
             if vertical_boot is None
             else 0.5 * np.mean(vertical_boot[index] ** 2 / vertical_variance)
         )
+        horizontal_objectives[index] = 0.5 * (jt + jr)
+        if vertical_boot is not None:
+            normalized = vertical_boot[index] / float(dust_weight_N)
+            physical_vertical_objectives[index] = 0.5 * np.mean((normalized / 0.02) ** 2)
+            vertical_rms_bootstrap[index] = np.sqrt(np.mean(normalized**2))
+            vertical_maximum_bootstrap[index] = np.max(np.abs(normalized))
         objectives[index] = (jt + jr + jz) / (3.0 if vertical is not None else 1.0)
     objective = (
         (tangential_component + normal_component + vertical_component) / 3.0
@@ -342,6 +458,30 @@ def evaluate_force_objective(
         else tangential_component + normal_component
     )
     objective_variance = max(float(np.var(objectives, ddof=1)), 1.0e-12)
+    horizontal_component = 0.5 * (tangential_component + normal_component)
+    horizontal_variance = max(
+        float(np.var(horizontal_objectives, ddof=1)), 1.0e-12
+    )
+    vertical_physical_component = (
+        0.0
+        if vertical is None
+        else 0.5 * float(np.mean((vertical_mean / (0.02 * float(dust_weight_N))) ** 2))
+    )
+    vertical_physical_variance = (
+        1.0e-12
+        if vertical is None
+        else max(float(np.var(physical_vertical_objectives, ddof=1)), 1.0e-12)
+    )
+    vertical_rms_variance = (
+        1.0e-12
+        if vertical is None
+        else max(float(np.var(vertical_rms_bootstrap, ddof=1)), 1.0e-12)
+    )
+    vertical_maximum_variance = (
+        1.0e-12
+        if vertical is None
+        else max(float(np.var(vertical_maximum_bootstrap, ddof=1)), 1.0e-12)
+    )
     rows = []
     for i, particle_id in enumerate(experiment.particle_ids):
         rows.append(
@@ -410,6 +550,12 @@ def evaluate_force_objective(
         vertical_maximum,
         vertical_contains_zero,
         tuple(rows),
+        horizontal_component,
+        horizontal_variance,
+        vertical_physical_component,
+        vertical_physical_variance,
+        vertical_rms_variance,
+        vertical_maximum_variance,
     )
 
 
@@ -580,6 +726,88 @@ def propose_noisy_expected_improvement(
     return best_point, best_value, probability
 
 
+def propose_constrained_noisy_expected_improvement(
+    objective_gp: HeteroscedasticGP,
+    log_rms_gp: HeteroscedasticGP,
+    log_maximum_gp: HeteroscedasticGP,
+    incumbent: float | None,
+    *,
+    rms_limit: float,
+    maximum_limit: float,
+    seed: int,
+    candidate_count: int = 4096,
+    fantasies: int = 512,
+) -> tuple[np.ndarray, float, float, float]:
+    """Feasibility-weighted noisy EI for two probabilistic constraints."""
+    if candidate_count < 16 or fantasies < 8:
+        raise ValueError("constrained NEI candidate and fantasy counts are too small")
+    if objective_gp.x is None:
+        raise RuntimeError("fit all GPs before proposing a constrained point")
+    dimension = objective_gp.x.shape[1]
+    sampler = stats.qmc.Sobol(d=dimension, scramble=True, seed=seed)
+    candidates = sampler.random_base2(math.ceil(math.log2(candidate_count)))[
+        :candidate_count
+    ]
+
+    rng = np.random.default_rng(seed + 17)
+
+    def acquisition_values(
+        points: np.ndarray, standards: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        rms_mean, rms_variance = log_rms_gp.predict(points)
+        max_mean, max_variance = log_maximum_gp.predict(points)
+        p_rms = special.ndtr(
+            (math.log(rms_limit) - rms_mean)
+            / np.sqrt(np.maximum(rms_variance, np.finfo(float).tiny))
+        )
+        p_max = special.ndtr(
+            (math.log(maximum_limit) - max_mean)
+            / np.sqrt(np.maximum(max_variance, np.finfo(float).tiny))
+        )
+        feasibility = p_rms * p_max
+        if incumbent is None:
+            return feasibility, feasibility
+        mean, variance = objective_gp.predict(points)
+        if standards is None:
+            ei = normal_expected_improvement(mean, variance, incumbent)
+        else:
+            samples = mean[:, None] + np.sqrt(variance)[:, None] * standards
+            ei = np.mean(np.maximum(incumbent - samples, 0.0), axis=1)
+        return ei * feasibility, feasibility
+
+    acquisition, feasibility = acquisition_values(
+        candidates, rng.normal(size=(len(candidates), fantasies))
+    )
+    top = np.argsort(acquisition)[-16:]
+    local_standard = rng.normal(size=(1, fantasies))
+
+    def negative_acquisition(point: np.ndarray) -> float:
+        value, _ = acquisition_values(np.asarray(point)[None, :], local_standard)
+        return -float(value[0])
+
+    best_index = int(np.argmax(acquisition))
+    best_point = candidates[best_index]
+    best_value = float(acquisition[best_index])
+    for index in top:
+        result = optimize.minimize(
+            negative_acquisition,
+            candidates[index],
+            method="L-BFGS-B",
+            bounds=((0.0, 1.0),) * dimension,
+        )
+        if result.success and -float(result.fun) > best_value:
+            best_point = np.asarray(result.x)
+            best_value = -float(result.fun)
+    _, selected_feasibility = acquisition_values(best_point[None, :])
+    improvement_probability = float(selected_feasibility[0])
+    if incumbent is not None:
+        mean, variance = objective_gp.predict(best_point[None, :])
+        improvement_probability *= float(
+            special.ndtr((0.99 * incumbent - mean[0]) / math.sqrt(variance[0]))
+        )
+    return best_point, best_value, improvement_probability, float(selected_feasibility[0])
+
+
 def scale_parameters(
     electron_temperature_eV: float,
     density_m3: float,
@@ -629,12 +857,15 @@ __all__ = [
     "ObjectiveResult",
     "choose_block_length",
     "evaluate_force_objective",
+    "ExponentialFieldFit",
+    "fit_required_field_exponential",
     "fit_radial_gradient",
     "load_experimental_forces",
     "moving_block_indices",
     "normal_expected_improvement",
     "project_xy_forces",
     "propose_noisy_expected_improvement",
+    "propose_constrained_noisy_expected_improvement",
     "scale_parameters",
     "unscale_parameters",
 ]

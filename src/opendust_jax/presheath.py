@@ -281,11 +281,9 @@ def load_presheath_background(path: Path | str) -> CylindricalSplineBackground:
 
 
 def _field_values(plasma: ArgonPresheathPlasmaSI, z: jax.Array) -> jax.Array:
-    field = plasma.electric_field
-    lower = -jnp.inf if field.z_min_m is None else field.z_min_m
-    upper = jnp.inf if field.z_max_m is None else field.z_max_m
-    bounded = jnp.clip(z, lower, upper)
-    return field.E0_V_m + field.alpha_V_m2 * bounded + field.beta_V_m3 * bounded**2
+    from .models import axial_electric_field_values_V_m
+
+    return axial_electric_field_values_V_m(plasma.electric_field, z)
 
 
 def _flux_table(plasma: ArgonPresheathPlasmaSI) -> tuple[jax.Array, jax.Array]:

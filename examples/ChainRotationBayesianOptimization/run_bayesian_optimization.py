@@ -144,13 +144,25 @@ def analyze_evaluation(
         "reference_density_m3": case.reference_density_m3,
         "electron_sticking_probability": case.electron_sticking_probability,
         "objective": result.value,
+        "search_objective": (
+            result.horizontal_component
+            if config.field_model == "exponential"
+            else result.value
+        ),
         "objective_variance": result.variance,
         "objective_std": math.sqrt(result.variance),
         "tangential_component": result.tangential_component,
         "normal_component": result.normal_component,
         "vertical_component": result.vertical_component,
+        "horizontal_component": result.horizontal_component,
+        "horizontal_variance": result.horizontal_variance,
+        "horizontal_std": math.sqrt(result.horizontal_variance),
+        "vertical_physical_component": result.vertical_physical_component,
+        "vertical_physical_variance": result.vertical_physical_variance,
         "vertical_rms_over_weight": result.vertical_rms_over_weight,
+        "vertical_rms_variance": result.vertical_rms_variance,
         "vertical_max_abs_over_weight": result.vertical_max_abs_over_weight,
+        "vertical_maximum_variance": result.vertical_maximum_variance,
         "vertical_ci_contains_zero": result.vertical_ci_contains_zero,
         "radial_gradient_V_m2": result.radial_gradient_V_m2,
         "radial_gradient_std_V_m2": result.radial_gradient_std_V_m2,
@@ -174,12 +186,24 @@ def analyze_evaluation(
         "superion_weight": metadata["superion_weight"],
         "charge_sem_above_one_percent": metadata["charge_sem_above_one_percent"],
         "stationarity_warning": metadata["stationarity_warning"],
+        "field_model": config.field_model,
     }
+    field_metadata = metadata.get("field", {})
+    if "E_infinity_V_m" in field_metadata:
+        value.update(
+            {
+                "E_infinity_V_m": field_metadata["E_infinity_V_m"],
+                "field_amplitude_V_m": field_metadata["amplitude_V_m"],
+                "field_length_m": field_metadata["length_m"],
+                "field_z_reference_m": field_metadata["z_reference_m"],
+            }
+        )
     manifest_path = directory / "evaluation_manifest.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         value["final_inner_iteration"] = int(manifest["final_iteration"])
         value["field_converged"] = bool(manifest["field_converged"])
+        value["confirmation_stage"] = bool(manifest.get("confirmation_stage", False))
     else:
         value["final_inner_iteration"] = config.inner_iterations
         value["field_converged"] = not config.vertical_mode
@@ -188,7 +212,10 @@ def analyze_evaluation(
         or (
             result.vertical_rms_over_weight < config.vertical_rms_acceptance
             and result.vertical_max_abs_over_weight < config.vertical_max_acceptance
-            and result.vertical_ci_contains_zero
+            and (
+                config.field_model == "exponential"
+                or result.vertical_ci_contains_zero
+            )
             and value["field_converged"]
         )
     )
@@ -223,13 +250,21 @@ def write_evaluations_csv(config, records: list[dict[str, Any]]) -> None:
         "reference_density_m3",
         "electron_sticking_probability",
         "objective",
+        "search_objective",
         "objective_variance",
         "objective_std",
         "tangential_component",
         "normal_component",
         "vertical_component",
+        "horizontal_component",
+        "horizontal_variance",
+        "horizontal_std",
+        "vertical_physical_component",
+        "vertical_physical_variance",
         "vertical_rms_over_weight",
+        "vertical_rms_variance",
         "vertical_max_abs_over_weight",
+        "vertical_maximum_variance",
         "vertical_ci_contains_zero",
         "radial_gradient_V_m2",
         "radial_gradient_std_V_m2",
@@ -241,6 +276,7 @@ def write_evaluations_csv(config, records: list[dict[str, Any]]) -> None:
         "final_relative_field_change",
         "final_inner_iteration",
         "field_converged",
+        "confirmation_stage",
         "physically_acceptable",
         "screening_length_m",
         "domain_radius_m",
@@ -251,11 +287,17 @@ def write_evaluations_csv(config, records: list[dict[str, Any]]) -> None:
         "superion_weight",
         "charge_sem_above_one_percent",
         "stationarity_warning",
+        "field_model",
+        "E_infinity_V_m",
+        "field_amplitude_V_m",
+        "field_length_m",
+        "field_z_reference_m",
+        "feasibility_probability",
     ]
     _atomic_write_csv(
         config.output_dir / "evaluations.csv",
         columns,
-        [{name: record[name] for name in columns} for record in records],
+        [{name: record.get(name, "") for name in columns} for record in records],
     )
 
 
