@@ -145,6 +145,7 @@ def propose(config, records):
         row
         for row in records
         if row.get("field_converged", False)
+        and row.get("tail_safe", False)
         and row["vertical_rms_over_weight"] < config.vertical_rms_acceptance
         and row["vertical_max_abs_over_weight"] < config.vertical_max_acceptance
     ]
@@ -192,6 +193,7 @@ def violation(config, row) -> float:
 def ranking_key(config, row):
     feasible = bool(
         row.get("field_converged", False)
+        and row.get("tail_safe", False)
         and row["vertical_rms_over_weight"] < config.vertical_rms_acceptance
         and row["vertical_max_abs_over_weight"] < config.vertical_max_acceptance
     )
@@ -239,6 +241,7 @@ def validate_two(config, records):
         result["source_evaluation_index"] = int(source["evaluation_index"])
         result["confirmed"] = bool(
             result["field_converged"]
+            and result.get("tail_safe", False)
             and result["vertical_rms_over_weight"] < config.vertical_rms_acceptance
             and result["vertical_max_abs_over_weight"] < config.vertical_max_acceptance
         )
@@ -272,6 +275,8 @@ def validate_two(config, records):
                 and pooled_maximum < config.vertical_max_acceptance
                 and source.get("field_converged", False)
                 and result.get("field_converged", False)
+                and source.get("tail_safe", False)
+                and result.get("tail_safe", False)
             ),
         }
         results.append(result)
@@ -377,6 +382,11 @@ def run(config):
             vertical_rms=record["vertical_rms_over_weight"],
             vertical_maximum=record["vertical_max_abs_over_weight"],
             field_converged=record["field_converged"],
+            tail_safe=record["tail_safe"],
+            tail_safety_margin_V_m=record["tail_safety_margin_V_m"],
+            field_growth_below_tail_V_m=record.get(
+                "field_growth_below_tail_V_m"
+            ),
         )
     records = discover_local_evaluations(config)
     write_evaluations_csv(config, records)

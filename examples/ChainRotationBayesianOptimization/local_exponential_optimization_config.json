@@ -1,5 +1,5 @@
 {
-  "output_dir": "results_exponential_local",
+  "output_dir": "results_exponential_local_tail_safe",
   "experimental_force_csv": "experiment2_marker13_mean_rotation_frame.csv",
   "temperature_bounds_eV": [4.0, 4.4],
   "density_bounds_m3": [2.4e14, 4.2e14],
@@ -36,6 +36,7 @@
   "exponential_minimum_length_m": 0.0002,
   "exponential_maximum_length_m": 0.005,
   "exponential_maximum_field_V_m": 10000.0,
+  "exponential_tail_minimum_sigma": 1.0,
   "particle_count": 131072,
   "bootstrap_replicates": 1000,
   "acquisition_candidates": 4096,

@@ -41,8 +41,9 @@ the midpoint of the dust chain and inside the active quadratic interval.
 ## Local exponential-field optimization
 
 `local_exponential_optimization_config.json` defines a separate constrained
-search around the former evaluations 42 and 52.  It writes only to
-`results_exponential_local/` and does not reuse their objective values.  The
+search around the former evaluations 42 and 52.  The tail-safe restart writes
+only to `results_exponential_local_tail_safe/` and does not reuse earlier local
+objective values.  The
 three search coordinates are
 
 ```text
@@ -58,7 +59,11 @@ E(z) = E_infinity - A exp(-(z-z_reference)/L),  0.2 mm <= L <= 5 mm
 ```
 
 It is clamped to constant endpoint values outside the same active interval as
-the quadratic workflow.  Each converged point receives one additional frozen-
+the quadratic workflow.  Every field fit additionally enforces
+`E(z_8) >= E_required(z_8) + 1 sigma`; because the exponential amplitude is
+positive, the field continues to increase from the last particle to the end of
+the active interval.  A confirmation stage that violates this one-sided tail
+condition is not physically acceptable.  Each converged point receives one additional frozen-
 field confirmation stage with an independent seed.  The outer optimizer uses
 the horizontal force score as its objective and treats RMS vertical imbalance
 below 2% of `mg` and maximum imbalance below 5% of `mg` as probabilistic
@@ -88,7 +93,7 @@ JAX_PLATFORMS=cpu python run_local_exponential_optimization.py --smoke
 MPLBACKEND=Agg python postprocess_local_exponential.py --smoke
 ```
 
-Smoke artifacts are isolated in `results_exponential_local/smoke/`; production
+Smoke artifacts are isolated in `results_exponential_local_tail_safe/smoke/`; production
 checkpoints are therefore neither read nor overwritten.
 
 ## Local inspection and smoke run

@@ -83,7 +83,10 @@ def main() -> None:
     maximum = np.asarray([float(row["vertical_max_abs_over_weight"]) for row in records])
     feasible = (rms < config.vertical_rms_acceptance) & (
         maximum < config.vertical_max_acceptance
-    ) & np.asarray([bool(row.get("field_converged", False)) for row in records])
+    ) & np.asarray([
+        bool(row.get("field_converged", False) and row.get("tail_safe", False))
+        for row in records
+    ])
 
     figure, axes = plt.subplots(1, 3, figsize=(16, 4.8), constrained_layout=True)
     scatter = axes[0].scatter(temperature, np.log10(density), c=horizontal, cmap="viridis", s=55)

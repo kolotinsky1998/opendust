@@ -81,6 +81,8 @@ def test_local_exponential_configuration_and_initial_design():
     assert value.density_bounds_m3 == (2.4e14, 4.2e14)
     assert value.electron_sticking_bounds == (0.85, 1.0)
     assert value.confirmation_stage
+    assert value.exponential_tail_minimum_sigma == 1.0
+    assert value.output_dir.name == "results_exponential_local_tail_safe"
     design = local_runner.initial_design(value)
     assert len(design) == 8
     assert design[0] == pytest.approx((4.16989, 3.817201e14, 0.933916))
@@ -145,6 +147,42 @@ def test_gls_exponential_fit_recovers_synthetic_field():
     predicted = np.asarray([fitted.field.value_V_m(float(item)) for item in z])
     np.testing.assert_allclose(predicted, target, rtol=2e-3)
     assert fitted.field.length_m == pytest.approx(expected.length_m, rel=0.08)
+
+
+def test_exponential_fit_enforces_tail_minimum_and_keeps_growing():
+    z = np.linspace(-2.0e-3, 0.4e-3, 8)
+    target = np.asarray([2500.0, 2900.0, 2970.0, 3010.0, 2980.0, 3090.0, 3130.0, 3200.0])
+    covariance = np.eye(8) * 15.0**2
+    minimum_tail = 3215.0
+    fitted = bo.fit_required_field_exponential(
+        z,
+        target,
+        active_z_min_m=-2.5e-3,
+        active_z_max_m=1.9e-3,
+        z_reference_m=z[0],
+        covariance_V2=covariance,
+        minimum_value_at_z_m=z[-1],
+        minimum_value_V_m=minimum_tail,
+    )
+    assert fitted.field.value_V_m(z[-1]) >= minimum_tail - 1.0e-6
+    assert fitted.field.value_V_m(1.9e-3) > fitted.field.value_V_m(z[-1])
+    assert fitted.field.derivative_V_m2(z[-1]) > 0.0
+
+
+def test_local_ranking_rejects_unsafe_tail():
+    value = simulation.load_config(
+        EXAMPLE_DIR / "local_exponential_optimization_config.json"
+    )
+    base = {
+        "field_converged": True,
+        "tail_safe": True,
+        "vertical_rms_over_weight": 0.01,
+        "vertical_max_abs_over_weight": 0.02,
+        "horizontal_component": 1.0,
+    }
+    unsafe = dict(base, tail_safe=False, horizontal_component=0.1)
+    assert local_runner.ranking_key(value, base)[0] == 0
+    assert local_runner.ranking_key(value, unsafe)[0] == 1
 
 
 def test_electron_sticking_scales_only_electron_charge_increment():

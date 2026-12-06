@@ -134,6 +134,7 @@ class OptimizationConfig:
     exponential_minimum_length_m: float = 0.2e-3
     exponential_maximum_length_m: float = 5.0e-3
     exponential_maximum_field_V_m: float = 1.0e4
+    exponential_tail_minimum_sigma: float = 0.0
     confirmation_stage: bool = False
     initial_design: tuple[tuple[float, float, float], ...] = ()
 
@@ -189,6 +190,7 @@ VERTICAL_CONFIG_FIELDS = {
     "exponential_minimum_length_m",
     "exponential_maximum_length_m",
     "exponential_maximum_field_V_m",
+    "exponential_tail_minimum_sigma",
     "confirmation_stage",
     "initial_design",
 }
@@ -210,6 +212,7 @@ def config_payload(config: OptimizationConfig) -> dict[str, Any]:
             "exponential_minimum_length_m",
             "exponential_maximum_length_m",
             "exponential_maximum_field_V_m",
+            "exponential_tail_minimum_sigma",
             "confirmation_stage",
             "initial_design",
         ):
@@ -251,6 +254,8 @@ def load_config(path: Path) -> OptimizationConfig:
                 raise ValueError("invalid exponential length bounds")
             if config.exponential_maximum_field_V_m <= 0.0:
                 raise ValueError("exponential maximum field must be positive")
+            if config.exponential_tail_minimum_sigma < 0.0:
+                raise ValueError("exponential tail safety sigma must be non-negative")
     elif config.inner_iterations != 6:
         raise ValueError("legacy Bayesian workflow requires exactly six inner stages")
     if config.particle_count != 2**17:
@@ -537,6 +542,16 @@ def _relaxed_next_field(
     required, covariance, block_length = _bootstrap_required_field(
         config, case, metadata, arrays
     )
+    tail_minimum_V_m = None
+    if config.field_model == "exponential":
+        tail_minimum_V_m = max(
+            1.0,
+            float(
+                required[-1]
+                + config.exponential_tail_minimum_sigma
+                * math.sqrt(max(float(covariance[-1, -1]), 0.0))
+            ),
+        )
     if config.field_model == "exponential":
         from bayesian_optimization import fit_required_field_exponential
 
@@ -550,6 +565,8 @@ def _relaxed_next_field(
             minimum_length_m=config.exponential_minimum_length_m,
             maximum_length_m=config.exponential_maximum_length_m,
             maximum_field_V_m=config.exponential_maximum_field_V_m,
+            minimum_value_at_z_m=float(dust_z[-1]),
+            minimum_value_V_m=tail_minimum_V_m,
         )
         target = fitted.field
     else:
@@ -616,6 +633,8 @@ def _relaxed_next_field(
                 minimum_length_m=config.exponential_minimum_length_m,
                 maximum_length_m=config.exponential_maximum_length_m,
                 maximum_field_V_m=config.exponential_maximum_field_V_m,
+                minimum_value_at_z_m=float(dust_z[-1]),
+                minimum_value_V_m=tail_minimum_V_m,
             )
             candidate = candidate_fit.field
         else:
@@ -646,6 +665,12 @@ def _relaxed_next_field(
         "required_field_mean_V_m": required.tolist(),
         "required_field_covariance_V2": covariance.tolist(),
         "bootstrap_block_length": block_length,
+        "tail_minimum_field_V_m": tail_minimum_V_m,
+        "tail_candidate_field_V_m": (
+            None
+            if config.field_model != "exponential"
+            else candidate.value_V_m(float(dust_z[-1]))
+        ),
         "relaxation": attempted_eta,
         "relaxation_reason": reason,
     }

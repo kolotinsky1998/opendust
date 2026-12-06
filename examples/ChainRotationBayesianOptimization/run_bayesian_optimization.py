@@ -131,6 +131,17 @@ def analyze_evaluation(
         bootstrap_replicates=config.bootstrap_replicates,
         seed=case.seed + 7919,
     )
+    tail_applied_field = float(arrays["input_field_sim_V_m"][-1])
+    tail_required_field = float(arrays["required_field_sim_V_m"][-1])
+    tail_required_sigma = float(
+        arrays["sem_total_force_N"][-1, 2]
+        / max(abs(float(arrays["mean_charge_C"][-1])), np.finfo(float).tiny)
+    )
+    tail_minimum_field = float(
+        tail_required_field
+        + config.exponential_tail_minimum_sigma * tail_required_sigma
+    )
+    tail_safety_margin = tail_applied_field - tail_minimum_field
     force_rows = [dict(row) for row in result.force_rows]
     _atomic_write_csv(
         directory / "force_comparison.csv", list(force_rows[0]), force_rows
@@ -187,15 +198,38 @@ def analyze_evaluation(
         "charge_sem_above_one_percent": metadata["charge_sem_above_one_percent"],
         "stationarity_warning": metadata["stationarity_warning"],
         "field_model": config.field_model,
+        "tail_applied_field_V_m": tail_applied_field,
+        "tail_required_field_V_m": tail_required_field,
+        "tail_required_field_sigma_V_m": tail_required_sigma,
+        "tail_minimum_field_V_m": tail_minimum_field,
+        "tail_safety_margin_V_m": tail_safety_margin,
+        "tail_safe": bool(
+            config.field_model != "exponential" or tail_safety_margin >= 0.0
+        ),
     }
     field_metadata = metadata.get("field", {})
     if "E_infinity_V_m" in field_metadata:
+        field_at_active_end = float(
+            field_metadata["E_infinity_V_m"]
+            - field_metadata["amplitude_V_m"]
+            * math.exp(
+                -(
+                    metadata["quadratic_z_max_m"]
+                    - field_metadata["z_reference_m"]
+                )
+                / field_metadata["length_m"]
+            )
+        )
         value.update(
             {
                 "E_infinity_V_m": field_metadata["E_infinity_V_m"],
                 "field_amplitude_V_m": field_metadata["amplitude_V_m"],
                 "field_length_m": field_metadata["length_m"],
                 "field_z_reference_m": field_metadata["z_reference_m"],
+                "field_at_active_end_V_m": field_at_active_end,
+                "field_growth_below_tail_V_m": (
+                    field_at_active_end - tail_applied_field
+                ),
             }
         )
     manifest_path = directory / "evaluation_manifest.json"
@@ -215,6 +249,9 @@ def analyze_evaluation(
             and (
                 config.field_model == "exponential"
                 or result.vertical_ci_contains_zero
+            )
+            and (
+                config.field_model != "exponential" or value["tail_safe"]
             )
             and value["field_converged"]
         )
@@ -292,6 +329,14 @@ def write_evaluations_csv(config, records: list[dict[str, Any]]) -> None:
         "field_amplitude_V_m",
         "field_length_m",
         "field_z_reference_m",
+        "tail_applied_field_V_m",
+        "tail_required_field_V_m",
+        "tail_required_field_sigma_V_m",
+        "tail_minimum_field_V_m",
+        "tail_safety_margin_V_m",
+        "tail_safe",
+        "field_at_active_end_V_m",
+        "field_growth_below_tail_V_m",
         "feasibility_probability",
     ]
     _atomic_write_csv(

@@ -6,6 +6,7 @@ import csv
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from scipy import linalg, optimize, special, stats
@@ -230,6 +231,8 @@ def fit_required_field_exponential(
     minimum_length_m: float = 0.2e-3,
     maximum_length_m: float = 5.0e-3,
     maximum_field_V_m: float = 1.0e4,
+    minimum_value_at_z_m: float | None = None,
+    minimum_value_V_m: float | None = None,
 ) -> ExponentialFieldFit:
     """Fit a positive, increasing, concave-down clamped exponential field."""
     z = np.asarray(z_m, dtype=np.float64)
@@ -242,6 +245,13 @@ def fit_required_field_exponential(
         raise ValueError("invalid exponential length bounds")
     if not np.all(np.isfinite(z)) or not np.all(np.isfinite(target)):
         raise ValueError("exponential field fit inputs must be finite")
+    if (minimum_value_at_z_m is None) != (minimum_value_V_m is None):
+        raise ValueError("tail constraint requires both its coordinate and value")
+    if minimum_value_at_z_m is not None:
+        if not z_reference_m <= minimum_value_at_z_m < active_z_max_m:
+            raise ValueError("tail constraint must lie between reference and active end")
+        if not math.isfinite(minimum_value_V_m) or minimum_value_V_m <= 0.0:
+            raise ValueError("tail minimum field must be finite and positive")
     precision = np.eye(len(z))
     if covariance_V2 is not None:
         covariance = np.asarray(covariance_V2, dtype=np.float64)
@@ -254,7 +264,9 @@ def fit_required_field_exponential(
 
     def unpack(parameters: np.ndarray) -> ExponentialElectricFieldSI:
         lower_value, upper_value, log_length = map(float, parameters)
-        length = math.exp(log_length)
+        length = min(
+            max(math.exp(log_length), minimum_length_m), maximum_length_m
+        )
         f_min = math.exp(-(active_z_min_m - z_reference_m) / length)
         f_max = math.exp(-(active_z_max_m - z_reference_m) / length)
         amplitude = (upper_value - lower_value) / (f_min - f_max)
@@ -282,21 +294,74 @@ def fit_required_field_exponential(
 
     low = max(1.0, min(float(np.min(target)), 0.9 * maximum_field_V_m))
     high = min(max(float(np.max(target)), low + 1.0), maximum_field_V_m)
-    initial = np.asarray([low, high, math.log(1.0e-3)])
+    initial_length = min(max(1.0e-3, minimum_length_m), maximum_length_m)
+    if minimum_value_at_z_m is not None:
+        f_min = math.exp(-(active_z_min_m - z_reference_m) / initial_length)
+        f_max = math.exp(-(active_z_max_m - z_reference_m) / initial_length)
+        f_tail = math.exp(-(minimum_value_at_z_m - z_reference_m) / initial_length)
+        fraction = (f_min - f_tail) / (f_min - f_max)
+        needed_high = low + (minimum_value_V_m - low) / max(fraction, 1.0e-12)
+        high = max(high, needed_high + 1.0e-6)
+        if high > maximum_field_V_m:
+            raise ValueError("tail minimum cannot be reached below maximum field")
+    initial = np.asarray([low, high, math.log(initial_length)])
     epsilon = max(1.0e-3, 1.0e-7 * maximum_field_V_m)
-    result = optimize.minimize(
-        residual,
-        initial,
-        method="SLSQP",
-        bounds=(
-            (epsilon, maximum_field_V_m - epsilon),
-            (2.0 * epsilon, maximum_field_V_m),
-            (math.log(minimum_length_m), math.log(maximum_length_m)),
-        ),
-        constraints=({"type": "ineq", "fun": lambda p: p[1] - p[0] - epsilon},),
-        options={"maxiter": 1000, "ftol": 1.0e-11},
-    )
-    parameters = result.x if result.success and np.all(np.isfinite(result.x)) else initial
+    constraints: list[dict[str, Any]] = [
+        {"type": "ineq", "fun": lambda p: p[1] - p[0] - epsilon}
+    ]
+    if minimum_value_at_z_m is not None:
+        def tail_constraint(parameters: np.ndarray) -> float:
+            try:
+                return (
+                    unpack(parameters).value_V_m(minimum_value_at_z_m)
+                    - minimum_value_V_m
+                )
+            except (ValueError, OverflowError):
+                return -1.0e100
+
+        constraints.append(
+            {
+                "type": "ineq",
+                "fun": tail_constraint,
+            }
+        )
+    candidates = [initial]
+    results = []
+    for length in (initial_length, minimum_length_m, maximum_length_m):
+        start = initial.copy()
+        start[2] = math.log(length)
+        result = optimize.minimize(
+            residual,
+            start,
+            method="SLSQP",
+            bounds=(
+                (epsilon, maximum_field_V_m - epsilon),
+                (2.0 * epsilon, maximum_field_V_m),
+                (math.log(minimum_length_m), math.log(maximum_length_m)),
+            ),
+            constraints=tuple(constraints),
+            options={"maxiter": 2000, "ftol": 1.0e-11},
+        )
+        results.append(result)
+        if np.all(np.isfinite(result.x)):
+            candidates.append(np.asarray(result.x))
+
+    def admissible(parameters: np.ndarray) -> bool:
+        try:
+            field = unpack(parameters)
+        except (ValueError, OverflowError):
+            return False
+        if minimum_value_at_z_m is not None and field.value_V_m(
+            minimum_value_at_z_m
+        ) < minimum_value_V_m - 1.0e-6:
+            return False
+        return True
+
+    feasible = [candidate for candidate in candidates if admissible(candidate)]
+    if not feasible:
+        raise RuntimeError("exponential fit could not satisfy its tail constraint")
+    parameters = min(feasible, key=residual)
+    result = min(results, key=lambda item: residual(item.x))
     field = unpack(parameters)
     field.validate_for_domain(
         max(abs(active_z_min_m), abs(active_z_max_m)) * 2.0 + 1.0e-12
@@ -304,7 +369,7 @@ def fit_required_field_exponential(
     return ExponentialFieldFit(
         field=field,
         residual_sum_squares=residual(parameters),
-        optimizer_success=bool(result.success),
+        optimizer_success=bool(result.success or admissible(parameters)),
         optimizer_message=str(result.message),
     )
 
