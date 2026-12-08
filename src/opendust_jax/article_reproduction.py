@@ -71,6 +71,7 @@ class PaperElectricField:
         z_min_m: float | None = None,
         z_max_m: float | None = None,
         minimum_vertex_z_m: float | None = None,
+        vertex_region: Literal["inside", "downstream"] = "inside",
         enforce_presheath_constraints: bool = True,
     ) -> QuadraticElectricFieldSI:
         """Convert ``E_paper(z_paper)`` to the opposite OpenDust coordinate."""
@@ -85,6 +86,7 @@ class PaperElectricField:
             z_min_m=z_min_m,
             z_max_m=z_max_m,
             minimum_vertex_z_m=minimum_vertex_z_m,
+            vertex_region=vertex_region,
             enforce_presheath_constraints=enforce_presheath_constraints,
         )
 
@@ -279,6 +281,8 @@ def fit_required_field_constrained(
     active_z_max_m: float,
     minimum_vertex_z_m: float | None = None,
     covariance_V2: np.ndarray | None = None,
+    vertex_region: Literal["inside", "downstream"] = "inside",
+    maximum_field_V_m: float | None = None,
 ) -> ConstrainedFieldFit:
     """Fit a field inside the strict presheath-admissible coefficient region.
 
@@ -338,6 +342,112 @@ def fit_required_field_constrained(
             True,
             False,
             "closed-form nonnegative-slope fit",
+        )
+
+    if vertex_region not in {"inside", "downstream"}:
+        raise ValueError("vertex_region must be 'inside' or 'downstream'")
+
+    if degree == 2 and vertex_region == "downstream":
+        covariance_si = None
+        if covariance_V2 is not None:
+            covariance_si = np.asarray(covariance_V2, dtype=np.float64)
+            covariance_si = 0.5 * (covariance_si + covariance_si.T)
+            scale = max(
+                float(np.max(np.diag(covariance_si))), np.finfo(float).tiny
+            )
+            covariance_si.flat[:: len(covariance_si) + 1] += 1.0e-9 * scale
+        precision_si = (
+            np.eye(len(target_V_mm))
+            if covariance_si is None
+            else np.linalg.pinv(covariance_si, rcond=1.0e-10)
+        )
+        z = np.asarray(z_sim_m, dtype=np.float64)
+        target = np.asarray(required_field_sim_V_m, dtype=np.float64)
+        z_tail = float(active_z_max_m)
+        interval_mm = (active_z_max_m - active_z_min_m) * 1.0e3
+        maximum = (
+            max(1.0e4, 2.0 * float(np.max(target)))
+            if maximum_field_V_m is None
+            else float(maximum_field_V_m)
+        )
+        if not math.isfinite(maximum) or maximum <= 1.0:
+            raise ValueError("maximum_field_V_m must be finite and greater than 1")
+
+        def simulation_field(parameters: np.ndarray) -> QuadraticElectricFieldSI:
+            tail_value, slope_per_mm, curvature_per_mm2 = map(float, parameters)
+            slope = slope_per_mm * 1.0e3
+            curvature = curvature_per_mm2 * 1.0e6
+            beta = -0.5 * curvature
+            alpha = slope - 2.0 * beta * z_tail
+            e0 = tail_value - alpha * z_tail - beta * z_tail**2
+            return QuadraticElectricFieldSI(
+                E0_V_m=e0,
+                alpha_V_m2=alpha,
+                beta_V_m3=beta,
+                z_min_m=active_z_min_m,
+                z_max_m=active_z_max_m,
+                minimum_vertex_z_m=active_z_max_m,
+                vertex_region="downstream",
+            )
+
+        def downstream_residual(parameters: np.ndarray) -> float:
+            field = simulation_field(parameters)
+            predicted = np.asarray([field.value_V_m(float(item)) for item in z])
+            error = predicted - target
+            return float(error @ precision_si @ error)
+
+        slope_upper = max(1.0, 10.0 * maximum / max(interval_mm, 1.0e-9))
+        curvature_upper = max(
+            1.0,
+            20.0 * maximum / max(interval_mm**2, 1.0e-18),
+        )
+        tail0 = float(np.clip(np.max(target), 1.0, maximum))
+        start = np.asarray([tail0, 0.05 * slope_upper, 0.01 * curvature_upper])
+
+        def inlet_positive(parameters: np.ndarray) -> float:
+            return simulation_field(parameters).value_V_m(active_z_min_m) - 1.0
+
+        candidates: list[np.ndarray] = []
+        messages: list[str] = []
+        for slope_fraction, curvature_fraction in (
+            (0.0, 1.0e-8),
+            (0.01, 0.001),
+            (0.05, 0.01),
+            (0.1, 0.05),
+        ):
+            initial = start.copy()
+            initial[1] = slope_fraction * slope_upper
+            initial[2] = max(1.0e-12, curvature_fraction * curvature_upper)
+            result = optimize.minimize(
+                downstream_residual,
+                initial,
+                method="SLSQP",
+                bounds=(
+                    (1.0, maximum),
+                    (0.0, slope_upper),
+                    (1.0e-12, curvature_upper),
+                ),
+                constraints=({"type": "ineq", "fun": inlet_positive},),
+                options={"maxiter": 2000, "ftol": 1.0e-11},
+            )
+            messages.append(str(result.message))
+            if np.all(np.isfinite(result.x)) and inlet_positive(result.x) >= -1.0e-6:
+                candidates.append(np.asarray(result.x, dtype=np.float64))
+        if not candidates:
+            raise RuntimeError("downstream quadratic fit could not satisfy constraints")
+        parameters = min(candidates, key=downstream_residual)
+        applied_sim = simulation_field(parameters)
+        applied_sim.validate_for_domain(height_m, lowest_dust_z_m=float(np.max(z)))
+        applied = PaperElectricField.from_simulation(applied_sim, height_m)
+        return ConstrainedFieldFit(
+            unconstrained,
+            applied,
+            unconstrained_residual,
+            downstream_residual(parameters),
+            True,
+            True,
+            False,
+            "; ".join(messages),
         )
 
     # In paper coordinates beta must be positive.  Parameterizing by the
@@ -528,6 +638,7 @@ def artifact_fingerprint(payload: Mapping[str, Any]) -> str:
                 if not (
                     (key == "minimum_vertex_z_m" and item is None)
                     or (key == "electron_sticking_probability" and item == 1.0)
+                    or (key == "vertex_region" and item == "inside")
                 )
             }
         if isinstance(value, (list, tuple)):

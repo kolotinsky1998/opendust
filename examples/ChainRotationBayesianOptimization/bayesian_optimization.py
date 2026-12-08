@@ -381,6 +381,7 @@ def evaluate_force_objective(
     *,
     vertical_force_history_N: np.ndarray | None = None,
     dust_weight_N: float | None = None,
+    physical_vertical_objective: bool = False,
     bootstrap_replicates: int = 1000,
     seed: int = 0,
 ) -> ObjectiveResult:
@@ -424,8 +425,16 @@ def evaluate_force_objective(
             np.var(vertical_boot, axis=0, ddof=1),
             (1.0e-8 * float(dust_weight_N)) ** 2,
         )
-        vertical_component = 0.5 * float(
+        statistical_vertical_component = 0.5 * float(
             np.mean(vertical_mean**2 / vertical_variance)
+        )
+        physical_vertical_component = 0.5 * float(
+            np.mean((vertical_mean / (0.02 * float(dust_weight_N))) ** 2)
+        )
+        vertical_component = (
+            physical_vertical_component
+            if physical_vertical_objective
+            else statistical_vertical_component
         )
         normalized_vertical = vertical_mean / float(dust_weight_N)
         vertical_rms = float(np.sqrt(np.mean(normalized_vertical**2)))
@@ -505,7 +514,7 @@ def evaluate_force_objective(
         jr = 0.5 * np.mean(
             (corrected - experimental_normal[index]) ** 2 / replicate_normal_variance
         )
-        jz = (
+        statistical_jz = (
             0.0
             if vertical_boot is None
             else 0.5 * np.mean(vertical_boot[index] ** 2 / vertical_variance)
@@ -516,7 +525,14 @@ def evaluate_force_objective(
             physical_vertical_objectives[index] = 0.5 * np.mean((normalized / 0.02) ** 2)
             vertical_rms_bootstrap[index] = np.sqrt(np.mean(normalized**2))
             vertical_maximum_bootstrap[index] = np.max(np.abs(normalized))
-        objectives[index] = (jt + jr + jz) / (3.0 if vertical is not None else 1.0)
+        selected_jz = (
+            physical_vertical_objectives[index]
+            if physical_vertical_objective
+            else statistical_jz
+        )
+        objectives[index] = (jt + jr + selected_jz) / (
+            3.0 if vertical is not None else 1.0
+        )
     objective = (
         (tangential_component + normal_component + vertical_component) / 3.0
         if vertical is not None
@@ -732,6 +748,21 @@ def normal_expected_improvement(
     )
 
 
+def objective_variance_with_field_drift(
+    bootstrap_variance: float,
+    current_objective: float,
+    previous_objective: float,
+    *,
+    field_converged: bool,
+) -> float:
+    """Add unresolved inner-iteration drift to an observation variance."""
+    values = (bootstrap_variance, current_objective, previous_objective)
+    if not all(math.isfinite(value) for value in values) or bootstrap_variance <= 0.0:
+        raise ValueError("objective values and positive variance must be finite")
+    drift = 0.0 if field_converged else current_objective - previous_objective
+    return float(bootstrap_variance + drift**2)
+
+
 def propose_noisy_expected_improvement(
     gp: HeteroscedasticGP,
     incumbent: float,
@@ -928,6 +959,7 @@ __all__ = [
     "load_experimental_forces",
     "moving_block_indices",
     "normal_expected_improvement",
+    "objective_variance_with_field_drift",
     "project_xy_forces",
     "propose_noisy_expected_improvement",
     "propose_constrained_noisy_expected_improvement",

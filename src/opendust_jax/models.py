@@ -113,6 +113,7 @@ class QuadraticElectricFieldSI:
     z_max_m: float | None = None
     enforce_presheath_constraints: bool = True
     minimum_vertex_z_m: float | None = None
+    vertex_region: str = "inside"
 
     def __post_init__(self) -> None:
         values = (self.E0_V_m, self.alpha_V_m2, self.beta_V_m3)
@@ -125,6 +126,8 @@ class QuadraticElectricFieldSI:
                 raise ValueError("electric-field bounds must be finite")
             if self.z_min_m >= self.z_max_m:
                 raise ValueError("z_min_m must be smaller than z_max_m")
+        if self.vertex_region not in {"inside", "downstream"}:
+            raise ValueError("vertex_region must be 'inside' or 'downstream'")
         if self.minimum_vertex_z_m is not None:
             if not math.isfinite(self.minimum_vertex_z_m):
                 raise ValueError("minimum_vertex_z_m must be finite")
@@ -132,9 +135,14 @@ class QuadraticElectricFieldSI:
                 raise ValueError(
                     "minimum_vertex_z_m requires explicit electric-field bounds"
                 )
-            if not self.z_min_m < self.minimum_vertex_z_m < self.z_max_m:
+            if self.vertex_region == "inside":
+                if not self.z_min_m < self.minimum_vertex_z_m < self.z_max_m:
+                    raise ValueError(
+                        "minimum_vertex_z_m must lie inside the active interval"
+                    )
+            elif self.minimum_vertex_z_m < self.z_max_m:
                 raise ValueError(
-                    "minimum_vertex_z_m must lie inside the active interval"
+                    "downstream minimum_vertex_z_m must be at or after z_max_m"
                 )
 
     def value_V_m(self, z_m: float) -> float:
@@ -170,12 +178,19 @@ class QuadraticElectricFieldSI:
         )
         if vertex <= z_min:
             raise ValueError("quadratic-field maximum must follow the acceleration boundary")
-        if vertex <= minimum_vertex:
-            raise ValueError(
-                "quadratic-field maximum must lie after the configured vertex bound"
-            )
-        if vertex >= z_max:
-            raise ValueError("quadratic-field maximum must lie inside the active interval")
+        if self.vertex_region == "downstream":
+            downstream_bound = max(minimum_vertex, z_max)
+            if vertex < downstream_bound:
+                raise ValueError(
+                    "quadratic-field maximum must lie at or after the downstream bound"
+                )
+        else:
+            if vertex <= minimum_vertex:
+                raise ValueError(
+                    "quadratic-field maximum must lie after the configured vertex bound"
+                )
+            if vertex >= z_max:
+                raise ValueError("quadratic-field maximum must lie inside the active interval")
         if self.value_V_m(z_max) <= self.value_V_m(z_min):
             raise ValueError("quadratic field must increase across its active interval")
         if lowest_dust_z_m is not None and vertex <= lowest_dust_z_m:

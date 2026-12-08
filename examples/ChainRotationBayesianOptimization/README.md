@@ -164,6 +164,59 @@ export OPENDUST_PYTHON="$(command -v python)"
 Monitor or cancel it with `squeue -u "$USER"`, `tail -f slurm-<job_id>.out`,
 or `scancel <job_id>`.
 
+## Updated-force synchronous three-GPU optimization
+
+`updated_forces_batch_optimization_config.json` is a separate broad search for
+the updated experimental force table.  It uses a downstream-vertex quadratic
+field, the combined objective `(J_tangential + J_normal + J_vertical) / 3`, 12
+Sobol evaluations followed by up to 60 GP evaluations, and strict synchronous
+batches of three.  Results are written to `results_updated_forces_batch/`; old
+optimization directories are not modified.
+
+The Slurm allocation is one task on one `rocky` node with three GPUs for one
+week.  Check that a suitable node exposes three devices:
+
+```bash
+srun --account=proj_1827 --partition=rocky --gres=gpu:3 --time=00:10:00 \
+  nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader
+```
+
+Activate the environment and refresh the editable installation:
+
+```bash
+cd /home/avtimofeev/developing_opendust/opendust
+module load cuda/12.9
+source /path/to/environment/bin/activate
+python -m pip install -e .
+```
+
+The CUDA pair-force source is unchanged.  Rebuild only after changing the
+checkout, Python/JAX/CUDA environment, or GPU architecture:
+
+```bash
+python scripts/build_cuda_pair_forces.py --cuda-arch 70  # V100
+# or
+python scripts/build_cuda_pair_forces.py --cuda-arch 80  # A100
+```
+
+Submit or resume the same output directory:
+
+```bash
+cd /home/avtimofeev/developing_opendust/opendust/examples/ChainRotationBayesianOptimization
+export OPENDUST_PYTHON="$(command -v python)"
+./submit_updated_forces_batch_optimization.sh
+```
+
+The coordinator pins its workers to `CUDA_VISIBLE_DEVICES=0,1,2`, updates the
+GP only after the complete batch, and resumes incomplete batches without
+rerunning compatible evaluation artifacts.  Monitor with:
+
+```bash
+squeue -u "$USER"
+tail -f slurm-<job_id>.out
+tail -f results_updated_forces_batch/worker_logs/*.log
+```
+
 ## Outputs
 
 `results/evaluations/` holds per-point six-stage NPZ/JSON artifacts and force

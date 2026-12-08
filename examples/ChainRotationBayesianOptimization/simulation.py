@@ -137,6 +137,14 @@ class OptimizationConfig:
     exponential_tail_minimum_sigma: float = 0.0
     confirmation_stage: bool = False
     initial_design: tuple[tuple[float, float, float], ...] = ()
+    quadratic_vertex_region: str = "inside"
+    quadratic_maximum_field_V_m: float = 1.0e4
+    batch_mode: bool = False
+    batch_size: int = 1
+    sobol_initial_points: int = 0
+    gp_evaluations: int = 0
+    final_validation_count: int = 1
+    combined_physical_vertical_objective: bool = False
 
     @property
     def dust_radius_m(self) -> float:
@@ -193,6 +201,14 @@ VERTICAL_CONFIG_FIELDS = {
     "exponential_tail_minimum_sigma",
     "confirmation_stage",
     "initial_design",
+    "quadratic_vertex_region",
+    "quadratic_maximum_field_V_m",
+    "batch_mode",
+    "batch_size",
+    "sobol_initial_points",
+    "gp_evaluations",
+    "final_validation_count",
+    "combined_physical_vertical_objective",
 }
 
 
@@ -215,6 +231,18 @@ def config_payload(config: OptimizationConfig) -> dict[str, Any]:
             "exponential_tail_minimum_sigma",
             "confirmation_stage",
             "initial_design",
+        ):
+            value.pop(name, None)
+    if not config.batch_mode:
+        for name in (
+            "quadratic_vertex_region",
+            "quadratic_maximum_field_V_m",
+            "batch_mode",
+            "batch_size",
+            "sobol_initial_points",
+            "gp_evaluations",
+            "final_validation_count",
+            "combined_physical_vertical_objective",
         ):
             value.pop(name, None)
     return value
@@ -256,12 +284,32 @@ def load_config(path: Path) -> OptimizationConfig:
                 raise ValueError("exponential maximum field must be positive")
             if config.exponential_tail_minimum_sigma < 0.0:
                 raise ValueError("exponential tail safety sigma must be non-negative")
+        if config.quadratic_vertex_region not in {"inside", "downstream"}:
+            raise ValueError(
+                "quadratic_vertex_region must be 'inside' or 'downstream'"
+            )
+        if config.quadratic_maximum_field_V_m <= 1.0:
+            raise ValueError("quadratic maximum field must exceed 1 V/m")
     elif config.inner_iterations != 6:
         raise ValueError("legacy Bayesian workflow requires exactly six inner stages")
     if config.particle_count != 2**17:
         raise ValueError("production Bayesian workflow requires exactly 2^17 superions")
-    if config.max_evaluations <= 0 or config.max_evaluations > 64:
-        raise ValueError("max_evaluations must lie in [1, 64]")
+    maximum_evaluations = 256 if config.batch_mode else 64
+    if config.max_evaluations <= 0 or config.max_evaluations > maximum_evaluations:
+        raise ValueError(
+            f"max_evaluations must lie in [1, {maximum_evaluations}]"
+        )
+    if config.batch_mode:
+        if config.batch_size != 3:
+            raise ValueError("batch workflow requires exactly three workers")
+        if config.sobol_initial_points <= 0 or config.sobol_initial_points % 3:
+            raise ValueError("Sobol initial design must contain full batches of three")
+        if config.gp_evaluations < 0 or config.gp_evaluations % 3:
+            raise ValueError("GP evaluation count must contain full batches of three")
+        if config.max_evaluations != config.sobol_initial_points + config.gp_evaluations:
+            raise ValueError("max_evaluations must equal Sobol plus GP evaluations")
+        if config.final_validation_count != 3:
+            raise ValueError("batch workflow validates exactly three candidates")
     if config.force_backend not in {"cuda", "jax"}:
         raise ValueError("force_backend must be 'cuda' or 'jax'")
     if not 0.0 < config.burn_in_plasma_periods < config.duration_plasma_periods:
@@ -273,7 +321,6 @@ def smoke_config(config: OptimizationConfig) -> OptimizationConfig:
     return replace(
         config,
         output_dir=config.output_dir / "smoke",
-        max_evaluations=1,
         particle_count=64,
         bootstrap_replicates=32,
         acquisition_candidates=64,
@@ -299,6 +346,11 @@ def smoke_config(config: OptimizationConfig) -> OptimizationConfig:
         field_convergence_tolerance=(
             1.0 if config.field_model == "exponential" else config.field_convergence_tolerance
         ),
+        batch_size=(3 if config.batch_mode else config.batch_size),
+        sobol_initial_points=(3 if config.batch_mode else config.sobol_initial_points),
+        gp_evaluations=0,
+        max_evaluations=(3 if config.batch_mode else 1),
+        final_validation_count=(3 if config.batch_mode else config.final_validation_count),
     )
 
 
@@ -514,8 +566,17 @@ def _field_from_dict(value: dict[str, Any]):
         "z_max_m",
         "enforce_presheath_constraints",
         "minimum_vertex_z_m",
+        "vertex_region",
     }
     return QuadraticElectricFieldSI(**{key: value[key] for key in names if key in value})
+
+
+def _quadratic_vertex_settings(
+    config: OptimizationConfig, geometry: OptimizationGeometry
+) -> tuple[float, str]:
+    if config.quadratic_vertex_region == "downstream":
+        return geometry.quadratic_z_max_m, "downstream"
+    return geometry.chain_midpoint_z_m, "inside"
 
 
 def _vertical_rms_and_uncertainty(
@@ -570,6 +631,7 @@ def _relaxed_next_field(
         )
         target = fitted.field
     else:
+        vertex_minimum, vertex_region = _quadratic_vertex_settings(config, geometry)
         fitted = fit_required_field_constrained(
             dust_z,
             required,
@@ -577,14 +639,17 @@ def _relaxed_next_field(
             2,
             active_z_min_m=geometry.quadratic_z_min_m,
             active_z_max_m=geometry.quadratic_z_max_m,
-            minimum_vertex_z_m=geometry.chain_midpoint_z_m,
+            minimum_vertex_z_m=vertex_minimum,
             covariance_V2=covariance,
+            vertex_region=vertex_region,
+            maximum_field_V_m=config.quadratic_maximum_field_V_m,
         )
         target = fitted.field.to_simulation(
             geometry.height_m,
             z_min_m=geometry.quadratic_z_min_m,
             z_max_m=geometry.quadratic_z_max_m,
-            minimum_vertex_z_m=geometry.chain_midpoint_z_m,
+            minimum_vertex_z_m=vertex_minimum,
+            vertex_region=vertex_region,
         )
     eta = float(config.initial_field_relaxation)
     reason = "initial relaxation"
@@ -638,17 +703,51 @@ def _relaxed_next_field(
             )
             candidate = candidate_fit.field
         else:
-            candidate = QuadraticElectricFieldSI(
-                E0_V_m=current_field.E0_V_m
-                + attempted_eta * (target.E0_V_m - current_field.E0_V_m),
-                alpha_V_m2=current_field.alpha_V_m2
-                + attempted_eta * (target.alpha_V_m2 - current_field.alpha_V_m2),
-                beta_V_m3=current_field.beta_V_m3
-                + attempted_eta * (target.beta_V_m3 - current_field.beta_V_m3),
-                z_min_m=geometry.quadratic_z_min_m,
-                z_max_m=geometry.quadratic_z_max_m,
-                minimum_vertex_z_m=geometry.chain_midpoint_z_m,
+            vertex_minimum, vertex_region = _quadratic_vertex_settings(
+                config, geometry
             )
+            if config.batch_mode:
+                current_values = np.asarray(
+                    [current_field.value_V_m(float(z)) for z in dust_z]
+                )
+                target_values = np.asarray(
+                    [target.value_V_m(float(z)) for z in dust_z]
+                )
+                mixed = current_values + attempted_eta * (
+                    target_values - current_values
+                )
+                candidate_fit = fit_required_field_constrained(
+                    dust_z,
+                    mixed,
+                    geometry.height_m,
+                    2,
+                    active_z_min_m=geometry.quadratic_z_min_m,
+                    active_z_max_m=geometry.quadratic_z_max_m,
+                    minimum_vertex_z_m=vertex_minimum,
+                    covariance_V2=covariance,
+                    vertex_region=vertex_region,
+                    maximum_field_V_m=config.quadratic_maximum_field_V_m,
+                )
+                candidate = candidate_fit.field.to_simulation(
+                    geometry.height_m,
+                    z_min_m=geometry.quadratic_z_min_m,
+                    z_max_m=geometry.quadratic_z_max_m,
+                    minimum_vertex_z_m=vertex_minimum,
+                    vertex_region=vertex_region,
+                )
+            else:
+                candidate = QuadraticElectricFieldSI(
+                    E0_V_m=current_field.E0_V_m
+                    + attempted_eta * (target.E0_V_m - current_field.E0_V_m),
+                    alpha_V_m2=current_field.alpha_V_m2
+                    + attempted_eta * (target.alpha_V_m2 - current_field.alpha_V_m2),
+                    beta_V_m3=current_field.beta_V_m3
+                    + attempted_eta * (target.beta_V_m3 - current_field.beta_V_m3),
+                    z_min_m=geometry.quadratic_z_min_m,
+                    z_max_m=geometry.quadratic_z_max_m,
+                    minimum_vertex_z_m=vertex_minimum,
+                    vertex_region=vertex_region,
+                )
         try:
             candidate.validate_for_domain(
                 geometry.height_m, lowest_dust_z_m=float(dust_z[0])
@@ -688,11 +787,13 @@ def stage_field_and_state(
     dust_z = geometry.simulation_positions_m[:, 2]
     if iteration == 1:
         value = constant_field_for_mach(config, case)
+        vertex_minimum, vertex_region = _quadratic_vertex_settings(config, geometry)
         field = QuadraticElectricFieldSI(
             E0_V_m=value,
             z_min_m=geometry.quadratic_z_min_m,
             z_max_m=geometry.quadratic_z_max_m,
-            minimum_vertex_z_m=geometry.chain_midpoint_z_m,
+            minimum_vertex_z_m=vertex_minimum,
+            vertex_region=vertex_region,
         )
         charge = -config.dust_mass_kg * config.gravity_m_s2 / value
         return field, config.initial_mach, np.full(len(dust_z), charge), None, None

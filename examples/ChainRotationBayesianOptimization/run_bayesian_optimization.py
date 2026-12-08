@@ -26,6 +26,7 @@ from bayesian_optimization import (
     HeteroscedasticGP,
     evaluate_force_objective,
     load_experimental_forces,
+    objective_variance_with_field_drift,
     propose_noisy_expected_improvement,
     scale_parameters,
     unscale_parameters,
@@ -87,6 +88,34 @@ def _atomic_write_csv(
     os.replace(temporary, path)
 
 
+def _objective_for_stage(config, case, metadata, arrays):
+    experiment = load_experimental_forces(config.experimental_force_csv)
+    if not np.array_equal(arrays["particle_ids"], experiment.particle_ids):
+        raise ValueError("simulation and experiment particle IDs do not match")
+    burn_in = int(metadata["burn_in_step"])
+    force_history = arrays["nonexternal_force_history_N"][burn_in:]
+    charge_history = arrays["charge_history_C"][burn_in:]
+    vertical_history = None
+    dust_weight = None
+    if config.vertical_mode:
+        dust_weight = config.dust_mass_kg * config.gravity_m_s2
+        vertical_history = (
+            arrays["nonexternal_force_history_N"][burn_in:, :, 2]
+            + arrays["external_force_history_N"][burn_in:, :, 2]
+            + dust_weight
+        )
+    return evaluate_force_objective(
+        force_history,
+        charge_history,
+        experiment,
+        vertical_force_history_N=vertical_history,
+        dust_weight_N=dust_weight,
+        physical_vertical_objective=config.combined_physical_vertical_objective,
+        bootstrap_replicates=config.bootstrap_replicates,
+        seed=case.seed + 7919,
+    )
+
+
 def analyze_evaluation(
     config,
     case,
@@ -107,30 +136,7 @@ def analyze_evaluation(
             == optimization_fingerprint(config)
         ):
             return cached
-    experiment = load_experimental_forces(config.experimental_force_csv)
-    if not np.array_equal(arrays["particle_ids"], experiment.particle_ids):
-        raise ValueError("simulation and experiment particle IDs do not match")
-    burn_in = int(metadata["burn_in_step"])
-    force_history = arrays["nonexternal_force_history_N"][burn_in:]
-    charge_history = arrays["charge_history_C"][burn_in:]
-    vertical_history = None
-    dust_weight = None
-    if config.vertical_mode:
-        dust_weight = config.dust_mass_kg * config.gravity_m_s2
-        vertical_history = (
-            arrays["nonexternal_force_history_N"][burn_in:, :, 2]
-            + arrays["external_force_history_N"][burn_in:, :, 2]
-            + dust_weight
-        )
-    result = evaluate_force_objective(
-        force_history,
-        charge_history,
-        experiment,
-        vertical_force_history_N=vertical_history,
-        dust_weight_N=dust_weight,
-        bootstrap_replicates=config.bootstrap_replicates,
-        seed=case.seed + 7919,
-    )
+    result = _objective_for_stage(config, case, metadata, arrays)
     tail_applied_field = float(arrays["input_field_sim_V_m"][-1])
     tail_required_field = float(arrays["required_field_sim_V_m"][-1])
     tail_required_sigma = float(
@@ -146,6 +152,47 @@ def analyze_evaluation(
     _atomic_write_csv(
         directory / "force_comparison.csv", list(force_rows[0]), force_rows
     )
+    manifest_path = directory / "evaluation_manifest.json"
+    manifest = (
+        json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest_path.is_file()
+        else {}
+    )
+    field_converged = bool(
+        manifest.get("field_converged", not config.vertical_mode)
+    )
+    field_drift = 0.0
+    component_drifts = {
+        "tangential_component_drift": 0.0,
+        "normal_component_drift": 0.0,
+        "vertical_component_drift": 0.0,
+    }
+    final_iteration = int(manifest.get("final_iteration", config.inner_iterations))
+    if config.vertical_mode and not field_converged and final_iteration > 1:
+        previous_metadata, previous_arrays = read_stage(
+            artifact_prefix(config, case, final_iteration - 1)
+        )
+        previous_result = _objective_for_stage(
+            config, case, previous_metadata, previous_arrays
+        )
+        field_drift = float(result.value - previous_result.value)
+        component_drifts = {
+            "tangential_component_drift": float(
+                result.tangential_component - previous_result.tangential_component
+            ),
+            "normal_component_drift": float(
+                result.normal_component - previous_result.normal_component
+            ),
+            "vertical_component_drift": float(
+                result.vertical_component - previous_result.vertical_component
+            ),
+        }
+    effective_objective_variance = objective_variance_with_field_drift(
+        result.variance,
+        result.value,
+        result.value - field_drift,
+        field_converged=field_converged,
+    )
     value = {
         "status": "complete",
         "optimization_fingerprint": optimization_fingerprint(config),
@@ -160,8 +207,12 @@ def analyze_evaluation(
             if config.field_model == "exponential"
             else result.value
         ),
-        "objective_variance": result.variance,
-        "objective_std": math.sqrt(result.variance),
+        "objective_variance": effective_objective_variance,
+        "objective_std": math.sqrt(effective_objective_variance),
+        "bootstrap_objective_variance": result.variance,
+        "field_nonconvergence_drift": field_drift,
+        "field_nonconvergence_variance": field_drift**2,
+        **component_drifts,
         "tangential_component": result.tangential_component,
         "normal_component": result.normal_component,
         "vertical_component": result.vertical_component,
@@ -232,9 +283,7 @@ def analyze_evaluation(
                 ),
             }
         )
-    manifest_path = directory / "evaluation_manifest.json"
-    if manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest:
         value["final_inner_iteration"] = int(manifest["final_iteration"])
         value["field_converged"] = bool(manifest["field_converged"])
         value["confirmation_stage"] = bool(manifest.get("confirmation_stage", False))
@@ -290,6 +339,12 @@ def write_evaluations_csv(config, records: list[dict[str, Any]]) -> None:
         "search_objective",
         "objective_variance",
         "objective_std",
+        "bootstrap_objective_variance",
+        "field_nonconvergence_drift",
+        "field_nonconvergence_variance",
+        "tangential_component_drift",
+        "normal_component_drift",
+        "vertical_component_drift",
         "tangential_component",
         "normal_component",
         "vertical_component",

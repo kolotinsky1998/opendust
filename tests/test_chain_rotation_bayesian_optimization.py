@@ -32,6 +32,9 @@ simulation = load_module("chain_rotation_bo_simulation", "simulation.py")
 local_runner = load_module(
     "chain_rotation_local_exponential", "run_local_exponential_optimization.py"
 )
+batch_runner = load_module(
+    "chain_rotation_batch_quadratic", "run_batch_quadratic_optimization.py"
+)
 
 
 def config():
@@ -70,6 +73,169 @@ def test_vertical_configuration_extends_legacy_workflow_without_changing_it():
     case = simulation.evaluation_case(vertical, 0, 5.0, 1.0e14)
     assert case.electron_sticking_probability == 1.0
     assert case.name.endswith("_se_1")
+
+
+def test_updated_force_batch_configuration_and_sobol_design():
+    value = simulation.load_config(
+        EXAMPLE_DIR / "updated_forces_batch_optimization_config.json"
+    )
+    assert value.batch_mode
+    assert value.batch_size == 3
+    assert value.max_evaluations == 72
+    assert value.sobol_initial_points == 12
+    assert value.gp_evaluations == 60
+    assert value.temperature_bounds_eV == (3.0, 6.0)
+    assert value.density_bounds_m3 == (5.0e13, 2.0e15)
+    assert value.electron_sticking_bounds == (0.2, 1.0)
+    assert value.quadratic_vertex_region == "downstream"
+    assert value.combined_physical_vertical_objective
+    raw = {
+        "sobol_initial_points": value.sobol_initial_points,
+        "base_seed": value.base_seed,
+        "temperature_bounds_eV": value.temperature_bounds_eV,
+        "density_bounds_m3": value.density_bounds_m3,
+        "electron_sticking_bounds": value.electron_sticking_bounds,
+    }
+    design = batch_runner.sobol_initial_design(raw)
+    assert len(design) == 12
+    assert len(set(design)) == 12
+    assert all(3.0 <= row[0] <= 6.0 for row in design)
+    assert all(5.0e13 <= row[1] <= 2.0e15 for row in design)
+    assert all(0.2 <= row[2] <= 1.0 for row in design)
+
+
+def test_downstream_quadratic_fit_places_vertex_after_active_zone():
+    z = np.linspace(-2.0e-3, 0.8e-3, 8)
+    required = np.linspace(1800.0, 3900.0, 8)
+    fitted = simulation.fit_required_field_constrained(
+        z,
+        required,
+        0.01,
+        2,
+        active_z_min_m=-2.5e-3,
+        active_z_max_m=1.5e-3,
+        minimum_vertex_z_m=1.5e-3,
+        vertex_region="downstream",
+        maximum_field_V_m=1.0e4,
+    )
+    field = fitted.field.to_simulation(
+        0.01,
+        z_min_m=-2.5e-3,
+        z_max_m=1.5e-3,
+        minimum_vertex_z_m=1.5e-3,
+        vertex_region="downstream",
+    )
+    field.validate_for_domain(0.01)
+    vertex = -field.alpha_V_m2 / (2.0 * field.beta_V_m3)
+    assert vertex >= field.z_max_m
+    values = np.asarray([field.value_V_m(item) for item in np.linspace(field.z_min_m, field.z_max_m, 50)])
+    assert np.all(np.diff(values) > 0.0)
+
+
+def test_physical_vertical_objective_does_not_reward_large_sem():
+    experiment = bo.ExperimentalForces(
+        particle_ids=np.asarray([1, 2]),
+        positions_m=np.asarray([[1.0e-4, 0.0, -1.0e-3], [0.0, 1.0e-4, 1.0e-3]]),
+        tangential_force_N=np.zeros(2),
+        normal_force_N=np.zeros(2),
+        tangential_sigma_N=np.full(2, 1.0e-12),
+        normal_sigma_N=np.full(2, 1.0e-12),
+    )
+    samples = 64
+    forces = np.zeros((samples, 2, 3))
+    charges = np.full((samples, 2), -1.0e-15)
+    weight = 9.0e-12
+    low_noise = np.full((samples, 2), 0.02 * weight)
+    alternating = np.where(np.arange(samples)[:, None] % 2, 1.0, -1.0)
+    high_noise = low_noise + alternating * np.asarray([[0.015, -0.015]]) * weight
+    first = bo.evaluate_force_objective(
+        forces,
+        charges,
+        experiment,
+        vertical_force_history_N=low_noise,
+        dust_weight_N=weight,
+        physical_vertical_objective=True,
+        bootstrap_replicates=64,
+        seed=2,
+    )
+    second = bo.evaluate_force_objective(
+        forces,
+        charges,
+        experiment,
+        vertical_force_history_N=high_noise,
+        dust_weight_N=weight,
+        physical_vertical_objective=True,
+        bootstrap_replicates=64,
+        seed=2,
+    )
+    assert first.vertical_component == pytest.approx(0.5)
+    assert second.vertical_component == pytest.approx(first.vertical_component)
+
+
+def test_nonconverged_field_drift_inflates_gp_noise():
+    converged = bo.objective_variance_with_field_drift(
+        0.2, 3.0, 2.5, field_converged=True
+    )
+    unconverged = bo.objective_variance_with_field_drift(
+        0.2, 3.0, 2.5, field_converged=False
+    )
+    assert converged == pytest.approx(0.2)
+    assert unconverged == pytest.approx(0.45)
+
+
+def test_gp_batch_contains_three_distinct_points():
+    value = simulation.load_config(
+        EXAMPLE_DIR / "updated_forces_batch_optimization_config.json"
+    )
+    raw = {
+        "base_seed": value.base_seed,
+        "batch_size": value.batch_size,
+        "temperature_bounds_eV": value.temperature_bounds_eV,
+        "density_bounds_m3": value.density_bounds_m3,
+        "electron_sticking_bounds": value.electron_sticking_bounds,
+        "acquisition_candidates": 64,
+        "acquisition_fantasies": 16,
+    }
+    records = []
+    for index, point in enumerate(
+        np.asarray(
+            [
+                [3.0, 5.0e13, 0.2],
+                [3.6, 1.0e14, 0.4],
+                [4.2, 2.0e14, 0.6],
+                [4.8, 4.0e14, 0.8],
+                [5.4, 8.0e14, 0.9],
+                [6.0, 2.0e15, 1.0],
+            ]
+        )
+    ):
+        records.append(
+            {
+                "electron_temperature_eV": point[0],
+                "reference_density_m3": point[1],
+                "electron_sticking_probability": point[2],
+                "objective": 1.0 + 0.2 * index,
+                "objective_variance": 0.05,
+            }
+        )
+    batch = batch_runner.propose_gp_batch(raw, records, batch_number=5)
+    assert len(batch) == 3
+    scaled = [
+        bo.scale_parameters(
+            row[0],
+            row[1],
+            value.temperature_bounds_eV,
+            value.density_bounds_m3,
+            row[2],
+            value.electron_sticking_bounds,
+        )
+        for row in batch
+    ]
+    assert min(
+        np.linalg.norm(scaled[left] - scaled[right])
+        for left in range(3)
+        for right in range(left + 1, 3)
+    ) > 1.0e-3
 
 
 def test_local_exponential_configuration_and_initial_design():
@@ -495,6 +661,17 @@ def test_local_exponential_slurm_is_single_rocky_seven_day_gpu_job():
     assert "#SBATCH --partition=rocky" in text
     assert "#SBATCH --account=proj_1827" in text
     assert "#SBATCH --gres=gpu:1" in text
+    assert "#SBATCH --time=7-00:00:00" in text
+
+
+def test_updated_force_slurm_is_one_weekly_three_gpu_job():
+    text = (
+        EXAMPLE_DIR / "slurm_updated_forces_batch_optimization.sh"
+    ).read_text(encoding="utf-8")
+    assert "#SBATCH --partition=rocky" in text
+    assert "#SBATCH --account=proj_1827" in text
+    assert "#SBATCH --gres=gpu:3" in text
+    assert "#SBATCH --ntasks=1" in text
     assert "#SBATCH --time=7-00:00:00" in text
     assert "#SBATCH --array" not in text
 
