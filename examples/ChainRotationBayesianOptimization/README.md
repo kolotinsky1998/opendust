@@ -173,6 +173,12 @@ Sobol evaluations followed by up to 60 GP evaluations, and strict synchronous
 batches of three.  Results are written to `results_updated_forces_batch/`; old
 optimization directories are not modified.
 
+The updated input snapshot uses dust diameter `5.17e-6 m` (radius
+`2.585e-6 m`).  The charging area, floating-potential charge estimate, dust
+mass, gravity force, and vertical-force normalization are all derived from this
+diameter.  For density `1490 kg/m^3`, the mass is
+`1.078093729345213e-13 kg` and `m_d g = 1.057609948487654e-12 N`.
+
 The Slurm allocation is one task on one `rocky` node with three GPUs for one
 week.  Check that a suitable node exposes three devices:
 

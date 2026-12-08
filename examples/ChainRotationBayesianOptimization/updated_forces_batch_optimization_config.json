@@ -42,7 +42,7 @@
   "pressure_Pa": 11.5,
   "neutral_temperature_K": 290.0,
   "ion_mass_kg": 6.6335209e-26,
-  "dust_diameter_m": 1.05e-5,
+  "dust_diameter_m": 5.17e-6,
   "dust_density_kg_m3": 1490.0,
   "gravity_m_s2": 9.81,
   "initial_mach": 0.5,

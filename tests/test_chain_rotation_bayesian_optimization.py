@@ -89,6 +89,17 @@ def test_updated_force_batch_configuration_and_sobol_design():
     assert value.electron_sticking_bounds == (0.2, 1.0)
     assert value.quadratic_vertex_region == "downstream"
     assert value.combined_physical_vertical_objective
+    assert value.dust_diameter_m == pytest.approx(5.17e-6)
+    assert value.dust_radius_m == pytest.approx(2.585e-6)
+    assert value.dust_mass_kg == pytest.approx(1.078093729345213e-13)
+    assert value.dust_mass_kg * value.gravity_m_s2 == pytest.approx(
+        1.057609948487654e-12
+    )
+    experiment = bo.load_experimental_forces(value.experimental_force_csv)
+    assert experiment.tangential_force_N[0] == pytest.approx(
+        1.7227502308896387e-15
+    )
+    assert experiment.normal_force_N[0] == pytest.approx(3.720587714210854e-15)
     raw = {
         "sobol_initial_points": value.sobol_initial_points,
         "base_seed": value.base_seed,
