@@ -97,7 +97,7 @@ def _objective_for_stage(config, case, metadata, arrays):
     charge_history = arrays["charge_history_C"][burn_in:]
     vertical_history = None
     dust_weight = None
-    if config.vertical_mode:
+    if config.vertical_mode and not config.horizontal_objective_only:
         dust_weight = config.dust_mass_kg * config.gravity_m_s2
         vertical_history = (
             arrays["nonexternal_force_history_N"][burn_in:, :, 2]
@@ -137,6 +137,12 @@ def analyze_evaluation(
         ):
             return cached
     result = _objective_for_stage(config, case, metadata, arrays)
+    chain_mean_vertical_force = float(
+        np.mean(np.asarray(arrays["mean_total_force_N"])[:, 2])
+    )
+    chain_rms_vertical_force = float(
+        np.sqrt(np.mean(np.asarray(arrays["mean_total_force_N"])[:, 2] ** 2))
+    )
     tail_applied_field = float(arrays["input_field_sim_V_m"][-1])
     tail_required_field = float(arrays["required_field_sim_V_m"][-1])
     tail_required_sigma = float(
@@ -187,10 +193,25 @@ def analyze_evaluation(
                 result.vertical_component - previous_result.vertical_component
             ),
         }
+    selected_objective = (
+        result.horizontal_component
+        if config.horizontal_objective_only
+        else result.value
+    )
+    selected_variance = (
+        result.horizontal_variance
+        if config.horizontal_objective_only
+        else result.variance
+    )
+    if config.horizontal_objective_only:
+        field_drift = 0.5 * (
+            component_drifts["tangential_component_drift"]
+            + component_drifts["normal_component_drift"]
+        )
     effective_objective_variance = objective_variance_with_field_drift(
-        result.variance,
-        result.value,
-        result.value - field_drift,
+        selected_variance,
+        selected_objective,
+        selected_objective - field_drift,
         field_converged=field_converged,
     )
     value = {
@@ -201,15 +222,15 @@ def analyze_evaluation(
         "electron_temperature_eV": case.electron_temperature_eV,
         "reference_density_m3": case.reference_density_m3,
         "electron_sticking_probability": case.electron_sticking_probability,
-        "objective": result.value,
+        "objective": selected_objective,
         "search_objective": (
             result.horizontal_component
-            if config.field_model == "exponential"
+            if config.field_model == "exponential" or config.horizontal_objective_only
             else result.value
         ),
         "objective_variance": effective_objective_variance,
         "objective_std": math.sqrt(effective_objective_variance),
-        "bootstrap_objective_variance": result.variance,
+        "bootstrap_objective_variance": selected_variance,
         "field_nonconvergence_drift": field_drift,
         "field_nonconvergence_variance": field_drift**2,
         **component_drifts,
@@ -219,6 +240,8 @@ def analyze_evaluation(
         "horizontal_component": result.horizontal_component,
         "horizontal_variance": result.horizontal_variance,
         "horizontal_std": math.sqrt(result.horizontal_variance),
+        "diagnostic_chain_mean_vertical_force_N": chain_mean_vertical_force,
+        "diagnostic_chain_rms_vertical_force_N": chain_rms_vertical_force,
         "vertical_physical_component": result.vertical_physical_component,
         "vertical_physical_variance": result.vertical_physical_variance,
         "vertical_rms_over_weight": result.vertical_rms_over_weight,
@@ -351,6 +374,8 @@ def write_evaluations_csv(config, records: list[dict[str, Any]]) -> None:
         "horizontal_component",
         "horizontal_variance",
         "horizontal_std",
+        "diagnostic_chain_mean_vertical_force_N",
+        "diagnostic_chain_rms_vertical_force_N",
         "vertical_physical_component",
         "vertical_physical_variance",
         "vertical_rms_over_weight",

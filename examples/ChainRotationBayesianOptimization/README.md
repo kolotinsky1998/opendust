@@ -223,6 +223,51 @@ tail -f slurm-<job_id>.out
 tail -f results_updated_forces_batch/worker_logs/*.log
 ```
 
+## Asynchronous constant-field three-GPU optimization
+
+`async_constant_optimization_config.json` is the separate successor to the
+synchronous quadratic-field search above.  It leaves all earlier result
+directories untouched and writes to `results_updated_forces_async_constant/`.
+The physical and optimization choices are:
+
+- `262144 = 2^18` superions in every production stage;
+- two BO coordinates only: `T_e` in `3--6 eV` and `n_0` in
+  `5e13--2e15 m^-3` (logarithmic density coordinate);
+- fixed electron sticking probability `s_e = 1`;
+- four constant-field stages per plasma point.  Stage 1 starts at Mach 0.5;
+  after each stage the next field is
+  `E = -(m_d g + mean(F_nonexternal,z)) / mean(Q)`, where both means include
+  time and all eight dust particles.  The inlet Mach is recomputed from this
+  field before preparing the next presheath;
+- the GP observation is only `J_xy = (J_tangential + J_normal)/2`.  Vertical
+  forces are still saved and plotted as a diagnostic but never enter the BO
+  objective;
+- 12 two-dimensional Sobol points followed by 60 noisy-GP proposals.
+
+The coordinator maintains a live queue of three subprocesses pinned to GPUs
+0, 1, and 2.  When any subprocess finishes, its result is incorporated and a
+new point is launched on that GPU immediately.  Running points are included as
+posterior-mean fantasies, preventing duplicate proposals without a synchronous
+three-point barrier.  Checkpoints and `async_optimizer_state.json` allow the
+same submission command to resume an interrupted run.
+
+Submit or resume the one-week `rocky` allocation:
+
+```bash
+cd /home/avtimofeev/developing_opendust/opendust/examples/ChainRotationBayesianOptimization
+export OPENDUST_PYTHON="$(command -v python)"
+./submit_async_constant_optimization.sh
+```
+
+Monitor the coordinator and individual workers with:
+
+```bash
+squeue -u "$USER"
+tail -f slurm-<job_id>.out
+tail -f results_updated_forces_async_constant/optimization.log
+tail -f results_updated_forces_async_constant/worker_logs/*.log
+```
+
 ## Outputs
 
 `results/evaluations/` holds per-point six-stage NPZ/JSON artifacts and force

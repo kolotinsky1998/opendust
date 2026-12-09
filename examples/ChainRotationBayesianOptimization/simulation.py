@@ -1,4 +1,4 @@
-"""Six-stage OpenDust simulation for one Bayesian-optimization evaluation."""
+"""OpenDust inner-field simulation for one Bayesian-optimization evaluation."""
 
 from __future__ import annotations
 
@@ -145,6 +145,7 @@ class OptimizationConfig:
     gp_evaluations: int = 0
     final_validation_count: int = 1
     combined_physical_vertical_objective: bool = False
+    horizontal_objective_only: bool = False
 
     @property
     def dust_radius_m(self) -> float:
@@ -209,11 +210,15 @@ VERTICAL_CONFIG_FIELDS = {
     "gp_evaluations",
     "final_validation_count",
     "combined_physical_vertical_objective",
+    "horizontal_objective_only",
 }
 
 
 def config_payload(config: OptimizationConfig) -> dict[str, Any]:
     value = asdict(config)
+    if not config.horizontal_objective_only:
+        # Preserve fingerprints of all pre-existing vertical workflows.
+        value.pop("horizontal_objective_only", None)
     if not config.vertical_mode:
         for name in VERTICAL_CONFIG_FIELDS:
             value.pop(name, None)
@@ -243,6 +248,7 @@ def config_payload(config: OptimizationConfig) -> dict[str, Any]:
             "gp_evaluations",
             "final_validation_count",
             "combined_physical_vertical_objective",
+            "horizontal_objective_only",
         ):
             value.pop(name, None)
     return value
@@ -268,15 +274,23 @@ def load_config(path: Path) -> OptimizationConfig:
     if config.vertical_mode:
         if not 1 <= config.minimum_inner_iterations <= config.inner_iterations:
             raise ValueError("vertical workflow requires min stages <= max stages")
-        if config.minimum_inner_iterations < 6 or config.inner_iterations > 12:
+        if config.field_model == "constant":
+            if config.minimum_inner_iterations != 4 or config.inner_iterations != 4:
+                raise ValueError(
+                    "constant-field workflow requires exactly four inner stages"
+                )
+        elif config.minimum_inner_iterations < 6 or config.inner_iterations > 12:
             raise ValueError("vertical workflow requires 6--12 inner stages")
         lower_s, upper_s = config.electron_sticking_bounds
-        if not 0.0 <= lower_s < upper_s <= 1.0:
+        fixed_unit_sticking = lower_s == upper_s == 1.0
+        if not (fixed_unit_sticking or 0.0 <= lower_s < upper_s <= 1.0):
             raise ValueError("electron sticking bounds must lie inside [0, 1]")
         if not lower_s <= config.initial_electron_sticking_probability <= upper_s:
             raise ValueError("initial electron sticking lies outside its bounds")
-        if config.field_model not in {"quadratic", "exponential"}:
-            raise ValueError("field_model must be 'quadratic' or 'exponential'")
+        if config.field_model not in {"constant", "quadratic", "exponential"}:
+            raise ValueError(
+                "field_model must be 'constant', 'quadratic' or 'exponential'"
+            )
         if config.field_model == "exponential":
             if not 0.0 < config.exponential_minimum_length_m <= config.exponential_maximum_length_m:
                 raise ValueError("invalid exponential length bounds")
@@ -292,8 +306,13 @@ def load_config(path: Path) -> OptimizationConfig:
             raise ValueError("quadratic maximum field must exceed 1 V/m")
     elif config.inner_iterations != 6:
         raise ValueError("legacy Bayesian workflow requires exactly six inner stages")
-    if config.particle_count != 2**17:
-        raise ValueError("production Bayesian workflow requires exactly 2^17 superions")
+    required_particles = 2**18 if config.field_model == "constant" else 2**17
+    if config.particle_count != required_particles:
+        raise ValueError(
+            "production Bayesian workflow requires exactly "
+            f"2^{int(math.log2(required_particles))} superions for "
+            f"field_model={config.field_model!r}"
+        )
     maximum_evaluations = 256 if config.batch_mode else 64
     if config.max_evaluations <= 0 or config.max_evaluations > maximum_evaluations:
         raise ValueError(
@@ -341,8 +360,12 @@ def smoke_config(config: OptimizationConfig) -> OptimizationConfig:
         background_maximum_transit_times=5.0,
         background_averaging_blocks=1,
         background_minimum_samples_per_convergence_window=1,
-        inner_iterations=6,
-        minimum_inner_iterations=(5 if config.field_model == "exponential" else 6),
+        inner_iterations=(4 if config.field_model == "constant" else 6),
+        minimum_inner_iterations=(
+            4
+            if config.field_model == "constant"
+            else (5 if config.field_model == "exponential" else 6)
+        ),
         field_convergence_tolerance=(
             1.0 if config.field_model == "exponential" else config.field_convergence_tolerance
         ),
@@ -497,7 +520,11 @@ def evaluation_directory(config: OptimizationConfig, case: PlasmaEvaluation) -> 
 def artifact_prefix(
     config: OptimizationConfig, case: PlasmaEvaluation, iteration: int
 ) -> Path:
-    suffix = "constant" if iteration == 1 else config.field_model
+    suffix = (
+        "constant"
+        if config.field_model == "constant" or iteration == 1
+        else config.field_model
+    )
     return evaluation_directory(config, case) / f"stage_{iteration:02d}_{suffix}"
 
 
@@ -540,6 +567,71 @@ def _bootstrap_required_field(
     mean = -(weight + np.mean(force_z, axis=0)) / np.mean(charge, axis=0)
     covariance = np.cov(required, rowvar=False, ddof=1)
     return mean, covariance, block_length
+
+
+def constant_field_for_mean_vertical_balance(
+    config: OptimizationConfig,
+    case: PlasmaEvaluation,
+    metadata: dict[str, Any],
+    arrays: dict[str, np.ndarray],
+) -> tuple[QuadraticElectricFieldSI, dict[str, Any]]:
+    """Return one constant field that cancels the chain-averaged vertical force.
+
+    The ratio is formed after averaging force and charge over both time and dust
+    particles.  This is deliberately different from averaging the eight
+    particle-wise required fields: it enforces the requested condition
+    ``mean_i(Fz_i) == 0`` exactly for the sampled charge and non-external force.
+    """
+    burn_in = int(metadata["burn_in_step"])
+    charge = np.asarray(arrays["charge_history_C"][burn_in:], dtype=np.float64)
+    nonexternal_z = np.asarray(
+        arrays["nonexternal_force_history_N"][burn_in:, :, 2], dtype=np.float64
+    )
+    if len(charge) < 4:
+        raise ValueError("too few post-burn-in samples for constant-field balance")
+    mean_charge = float(np.mean(charge))
+    if not math.isfinite(mean_charge) or abs(mean_charge) <= np.finfo(float).tiny:
+        raise RuntimeError("mean dust charge is zero or non-finite")
+    dust_weight = config.dust_mass_kg * config.gravity_m_s2
+    mean_nonexternal = float(np.mean(nonexternal_z))
+    target_value = -(dust_weight + mean_nonexternal) / mean_charge
+    if not math.isfinite(target_value) or target_value <= 0.0:
+        raise RuntimeError(
+            f"mean-force balance produced a non-positive field: {target_value!r} V/m"
+        )
+
+    from bayesian_optimization import choose_block_length, moving_block_indices
+
+    block_length = choose_block_length(charge, nonexternal_z)
+    replicates = max(32, int(config.bootstrap_replicates))
+    rng = np.random.default_rng(case.seed + 3571 * int(metadata["iteration"]))
+    indices = moving_block_indices(len(charge), block_length, replicates, rng)
+    charge_boot = np.mean(charge[indices], axis=(1, 2))
+    force_boot = np.mean(nonexternal_z[indices], axis=(1, 2))
+    field_boot = -(dust_weight + force_boot) / charge_boot
+    field_std = float(np.std(field_boot, ddof=1))
+
+    field = QuadraticElectricFieldSI(
+        E0_V_m=target_value,
+        alpha_V_m2=0.0,
+        beta_V_m3=0.0,
+        z_min_m=float(metadata["geometry"]["quadratic_z_min_m"]),
+        z_max_m=float(metadata["geometry"]["quadratic_z_max_m"]),
+    )
+    details = {
+        "method": "chain_mean_vertical_force_zero",
+        "mean_charge_C": mean_charge,
+        "mean_nonexternal_vertical_force_N": mean_nonexternal,
+        "dust_weight_N": dust_weight,
+        "target_constant_field_V_m": target_value,
+        "target_constant_field_std_V_m": field_std,
+        "bootstrap_block_length": block_length,
+        "bootstrap_replicates": replicates,
+        "predicted_chain_mean_vertical_force_N": float(
+            mean_nonexternal + mean_charge * target_value + dust_weight
+        ),
+    }
+    return field, details
 
 
 def _field_from_dict(value: dict[str, Any]):
@@ -1119,6 +1211,18 @@ def run_stage(
         next_update = None
         next_fit_value = None
         next_relaxation = 0.0
+    elif config.vertical_mode and config.field_model == "constant":
+        next_field, next_update = constant_field_for_mean_vertical_balance(
+            config,
+            case,
+            payload,
+            arrays,
+        )
+        next_fit_value = {
+            "model": "constant",
+            "E0_V_m": next_field.E0_V_m,
+        }
+        next_relaxation = 1.0
     elif config.vertical_mode:
         next_field, next_update, _, _ = _relaxed_next_field(
             config,
@@ -1216,7 +1320,11 @@ def run_evaluation(
     for iteration in range(1, config.inner_iterations + 1):
         prefix = run_stage(config, case, geometry, iteration)
         metadata, _ = read_stage(prefix)
-        if config.vertical_mode and iteration >= config.minimum_inner_iterations:
+        if (
+            config.vertical_mode
+            and config.field_model != "constant"
+            and iteration >= config.minimum_inner_iterations
+        ):
             worsening = (
                 (metadata.get("next_field_update") or {}).get("relaxation_reason")
                 == "oscillation or significant worsening"
@@ -1232,6 +1340,12 @@ def run_evaluation(
                 final_iteration = iteration
                 converged = True
                 break
+    if config.field_model == "constant":
+        # This workflow is intentionally a fixed four-step self-consistency
+        # iteration.  Completion means all four requested fields were sampled;
+        # it does not impose an additional early-stop tolerance.
+        final_iteration = config.inner_iterations
+        converged = final_iteration == 4
     final_prefix = artifact_prefix(config, case, final_iteration)
     if config.confirmation_stage and converged:
         final_metadata, final_arrays = read_stage(final_prefix)
@@ -1259,6 +1373,11 @@ def run_evaluation(
         "consecutive_converged_updates": consecutive,
         "maximum_inner_iterations": config.inner_iterations,
         "confirmation_stage": bool(config.confirmation_stage and converged),
+        "field_balance_method": (
+            "chain_mean_vertical_force_zero"
+            if config.field_model == "constant"
+            else "particlewise_required_field_fit"
+        ),
         "final_stage_prefix": final_prefix.name,
     }
     atomic_write_json(evaluation_directory(config, case) / "evaluation_manifest.json", manifest)
@@ -1291,6 +1410,7 @@ __all__ = [
     "artifact_prefix",
     "atomic_write_json",
     "build_geometry",
+    "constant_field_for_mean_vertical_balance",
     "constant_field_for_mach",
     "config_payload",
     "evaluation_case",

@@ -35,6 +35,9 @@ local_runner = load_module(
 batch_runner = load_module(
     "chain_rotation_batch_quadratic", "run_batch_quadratic_optimization.py"
 )
+async_constant_runner = load_module(
+    "chain_rotation_async_constant", "run_async_constant_optimization.py"
+)
 
 
 def config():
@@ -113,6 +116,64 @@ def test_updated_force_batch_configuration_and_sobol_design():
     assert all(3.0 <= row[0] <= 6.0 for row in design)
     assert all(5.0e13 <= row[1] <= 2.0e15 for row in design)
     assert all(0.2 <= row[2] <= 1.0 for row in design)
+
+
+def test_async_constant_configuration_is_two_dimensional_and_fixed_sticking():
+    value = simulation.load_config(
+        EXAMPLE_DIR / "async_constant_optimization_config.json"
+    )
+    assert value.field_model == "constant"
+    assert value.inner_iterations == value.minimum_inner_iterations == 4
+    assert value.particle_count == 2**18
+    assert value.horizontal_objective_only
+    assert value.electron_sticking_bounds == (1.0, 1.0)
+    assert value.initial_electron_sticking_probability == 1.0
+    assert value.batch_size == 3
+    assert value.sobol_initial_points == 12
+    assert value.gp_evaluations == 60
+    raw = {
+        "sobol_initial_points": value.sobol_initial_points,
+        "base_seed": value.base_seed,
+        "temperature_bounds_eV": value.temperature_bounds_eV,
+        "density_bounds_m3": value.density_bounds_m3,
+    }
+    design = async_constant_runner.sobol_initial_design(raw)
+    assert len(design) == 12
+    assert len(set(design)) == 12
+    assert all(len(point) == 2 for point in design)
+    case = simulation.evaluation_case(value, 0, 5.0, 1.0e14)
+    assert case.electron_sticking_probability == 1.0
+
+
+def test_constant_field_update_zeros_chain_mean_vertical_force():
+    value = simulation.load_config(
+        EXAMPLE_DIR / "async_constant_optimization_config.json"
+    )
+    case = simulation.evaluation_case(value, 0, 5.0, 1.0e14)
+    charge = np.full((32, 8), -2.0e-15)
+    nonexternal = np.zeros((32, 8, 3))
+    nonexternal[:, :, 2] = 3.0e-13
+    metadata = {
+        "burn_in_step": 0,
+        "iteration": 1,
+        "geometry": {"quadratic_z_min_m": -2.0e-3, "quadratic_z_max_m": 3.0e-3},
+    }
+    field, detail = simulation.constant_field_for_mean_vertical_balance(
+        value,
+        case,
+        metadata,
+        {
+            "charge_history_C": charge,
+            "nonexternal_force_history_N": nonexternal,
+        },
+    )
+    expected = -(value.dust_mass_kg * value.gravity_m_s2 + 3.0e-13) / -2.0e-15
+    assert field.E0_V_m == pytest.approx(expected)
+    assert field.alpha_V_m2 == 0.0
+    assert field.beta_V_m3 == 0.0
+    assert detail["predicted_chain_mean_vertical_force_N"] == pytest.approx(
+        0.0, abs=1e-26
+    )
 
 
 def test_downstream_quadratic_fit_places_vertex_after_active_zone():
@@ -685,6 +746,24 @@ def test_updated_force_slurm_is_one_weekly_three_gpu_job():
     assert "#SBATCH --ntasks=1" in text
     assert "#SBATCH --time=7-00:00:00" in text
     assert "#SBATCH --array" not in text
+
+
+def test_async_constant_slurm_and_nonbarrier_dispatcher():
+    text = (EXAMPLE_DIR / "slurm_async_constant_optimization.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "#SBATCH --partition=rocky" in text
+    assert "#SBATCH --account=proj_1827" in text
+    assert "#SBATCH --gres=gpu:3" in text
+    assert "#SBATCH --ntasks=1" in text
+    assert "#SBATCH --time=7-00:00:00" in text
+    source = (EXAMPLE_DIR / "run_async_constant_optimization.py").read_text(
+        encoding="utf-8"
+    )
+    assert "process.poll()" in source
+    assert "CUDA_VISIBLE_DEVICES" in source
+    assert "Kriging-believer fantasies" in source
+    assert "process.wait()" not in source
 
 
 def test_postprocessing_declares_complete_png_pdf_report_set():
