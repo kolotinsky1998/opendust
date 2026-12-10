@@ -142,3 +142,42 @@ sbatch examples/ChainRotationMaxwellStress/slurm_momentum_balance.sh
 ```bash
 python examples/ChainRotationMaxwellStress/run.py --smoke --momentum-balance --output /tmp/chain-balance-smoke
 ```
+
+## Подшаговые силы для всей цепочки
+
+Из корня репозитория в том же окружении CUDA и JAX запустите
+
+```bash
+sbatch examples/ChainRotationMaxwellStress/slurm_chain_substeps.sh
+```
+
+Для использования фона из предыдущей задачи добавьте к команде
+`--background /path/to/momentum_027_4607980/presheath_background.npz`.
+По умолчанию скрипт использует исходный seed и все параметры `evaluation_027.json`.
+При каждом подшаге интегрируются два полутолчка Юкавы во всех трёх направлениях
+для каждой пылинки с текущими координатами и зарядами. Для переинжектированного
+иона правый полутолчок пропускается. За большой шаг добавляются импульс сбора
+(однократно) и тот же фоновый вклад в силу, что и в штатном расчёте.
+
+В `results/chain_substeps_027_<job_id>/chain_substep_forces.npz` находятся четыре
+массива формы (основной шаг, пылинка, x/y/z) в ньютонах: `substep_ion_N`,
+`endpoint_ion_N`, `substep_total_N`, `endpoint_total_N`. Они начинаются с шага 1,
+до отбрасывания прогрева. Суммарная сила включает также межпылевую силу,
+внешнее поле и тяжесть. Для этих вкладов используются штатные значения.
+В `chain_substep_summary.csv` сохранены средние после прогрева, стандартные ошибки
+и ошибка парной разности для полных блоков по 32, 64 и 128 шагов. Радиальная
+и тангенциальная проекции используют лабораторную ось вращения; вертикаль
+направлена вдоль оси z симуляции. Статистика в обычном `structure.npz`
+соответствует штатной записи.
+
+После скачивания результата постройте график зависимости от номера пылинки
+на компьютере с Matplotlib:
+
+```bash
+python examples/ChainRotationMaxwellStress/plot_chain_substeps.py /path/to/chain_substeps_027_JOBID
+```
+
+График `chain_forces_block_64.png` показывает средние ± одну стандартную ошибку.
+Размер блока можно выбрать через `--block-steps`. Для короткой CPU-проверки
+используйте `run.py --smoke --chain-substeps --output /tmp/chain-smoke`
+и выберите для графика блок в 2 или 4 шага.

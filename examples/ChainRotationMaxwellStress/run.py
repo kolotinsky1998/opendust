@@ -64,7 +64,10 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--samples-per-block", type=int)
     parser.add_argument("--potential-softening-um", type=float, default=0.0)
     parser.add_argument("--smoke", action="store_true", help="Small CPU exercise, not a physics run")
-    parser.add_argument("--momentum-balance", action="store_true",
+    observers = parser.add_mutually_exclusive_group()
+    observers.add_argument("--chain-substeps", action="store_true",
+                           help="Integrate all three ion-force components for every grain")
+    observers.add_argument("--momentum-balance", action="store_true",
                         help="Compare direct, control-volume and conditional ion forces")
     parser.add_argument("--particle-id", type=int, default=1)
     parser.add_argument("--block-steps", type=int, nargs="+")
@@ -156,13 +159,20 @@ def run(args: argparse.Namespace) -> tuple[Path, Path]:
     if getattr(args, "momentum_balance", False):
         from examples.ChainRotationMaxwellStress.momentum_balance import MomentumBalance
         observer = MomentumBalance(case, args.particle_id, args.sphere_radii_um)
+    elif getattr(args, "chain_substeps", False):
+        from examples.ChainRotationMaxwellStress.chain_substeps import ChainSubsteps
+        observer = ChainSubsteps()
+    if observer is not None:
         block_sizes = args.block_steps or ((2, 4) if args.smoke else (32, 64, 128))
         if min(block_sizes) < 1 or (steps - burn_in + 1) // max(block_sizes) < 4:
             raise ValueError("each block size must allow at least four full post-burn-in blocks")
     start = perf_counter()
     result = engine.run(multirate_observer=observer)
     production_wall_s = perf_counter() - start
-    if observer is not None:
+    if getattr(args, "chain_substeps", False):
+        observer.save(args.output, burn_in, block_sizes, result, ids, xyz_lab,
+                      material.dust_mass_kg * material.gravity_m_s2)
+    elif observer is not None:
         observer.save(args.output, burn_in, block_sizes)
 
     field = np.asarray([plasma.electric_field.value_V_m(z) for z in positions[:, 2]])
@@ -193,7 +203,9 @@ def run(args: argparse.Namespace) -> tuple[Path, Path]:
         "background_fingerprint": background.fingerprint,
         "orbit_stationarity_warning": bool(np.any(summary["stationarity_warning_orbit_force_N"])),
     }
-    if observer is not None:
+    if getattr(args, "chain_substeps", False):
+        metadata["chain_substeps"] = dict(block_steps=block_sizes, particle_ids=ids.tolist())
+    elif observer is not None:
         metadata["momentum_balance"] = dict(particle_id=args.particle_id, block_steps=block_sizes,
                                             radii_m=observer.radii.tolist())
     if maxwell is not None:
