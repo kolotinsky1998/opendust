@@ -1,0 +1,43 @@
+#!/bin/bash
+#SBATCH --job-name=od-chain-maxwell
+#SBATCH --account=proj_1827
+#SBATCH --partition=rocky
+#SBATCH --gres=gpu:1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=1
+#SBATCH --time=7-00:00:00
+set -euo pipefail
+
+EXAMPLE_DIR="${OPENDUST_EXAMPLE_DIR:-${SLURM_SUBMIT_DIR:?SLURM_SUBMIT_DIR is not set}}"
+if [[ -f "$EXAMPLE_DIR/examples/ChainRotationMaxwellStress/run.py" ]]; then
+  EXAMPLE_DIR="$EXAMPLE_DIR/examples/ChainRotationMaxwellStress"
+fi
+if [[ ! -f "$EXAMPLE_DIR/evaluation_027.json" || ! -f "$EXAMPLE_DIR/run.py" ]]; then
+  echo "Submit from the repository root or examples/ChainRotationMaxwellStress, or set OPENDUST_EXAMPLE_DIR." >&2
+  exit 1
+fi
+REPO_DIR="$(cd "$EXAMPLE_DIR/../.." && pwd)"
+PYTHON_EXECUTABLE="${OPENDUST_PYTHON:-python3}"
+OUTPUT_DIR="$EXAMPLE_DIR/results/evaluation_027_${SLURM_JOB_ID:?SLURM_JOB_ID is not set}"
+
+if type module >/dev/null 2>&1; then
+  module load cuda/12.9
+fi
+export PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
+export JAX_ENABLE_X64=1
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1
+
+echo "Starting the fixed-chain Maxwell stress calculation on $(hostname)"
+"$PYTHON_EXECUTABLE" -c '
+import jax
+from opendust_jax import cuda_pair_forces_available
+
+print("JAX devices:", jax.devices(), flush=True)
+if jax.default_backend() != "gpu" or not cuda_pair_forces_available():
+    raise SystemExit("A JAX GPU backend and the OpenDust CUDA FFI library are required.")
+'
+exec "$PYTHON_EXECUTABLE" -u "$EXAMPLE_DIR/run.py" \
+  --config "$EXAMPLE_DIR/evaluation_027.json" --maxwell --output "$OUTPUT_DIR" "$@"

@@ -30,6 +30,7 @@ from opendust_jax.diagnostics import (
     plane_cic_density_snapshot_m3,
     plane_potential_snapshot_V,
 )
+from opendust_jax.maxwell_stress import MaxwellStressResult
 from opendust_jax.models import (
     ArgonPresheathPlasmaSI,
     ChargingSubcyclingConfig,
@@ -38,6 +39,7 @@ from opendust_jax.models import (
     DustParticleSI,
     FieldDrivenPlasmaSI,
     MaxwellianPlasmaSI,
+    MaxwellStressConfig,
     OutputConfig,
     PlaneDiagnosticConfig,
     PolynomialBackgroundConfig,
@@ -96,6 +98,8 @@ __all__ = [
     "FieldDrivenPlasmaSI",
     "LegacyChargeExchangeCollision",
     "MaxwellianPlasmaSI",
+    "MaxwellStressConfig",
+    "MaxwellStressResult",
     "OpenDustJAX",
     "OutputConfig",
     "PaperElectricField",

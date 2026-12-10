@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, NamedTuple, TypeAlias
+from typing import TYPE_CHECKING, Literal, NamedTuple, TypeAlias
 import math
 import warnings
 
 import jax
 import jax.numpy as jnp
+
+if TYPE_CHECKING:
+    from opendust_jax.maxwell_stress import MaxwellStressResult
 
 
 ELEMENTARY_CHARGE_C = 1.602176634e-19
@@ -533,6 +536,35 @@ class PlaneDiagnosticConfig:
 
 
 @dataclass(frozen=True)
+class MaxwellStressConfig:
+    """Sample local ion-potential grids for post-run surface integration."""
+
+    radii_m: tuple[float, ...]
+    start_step: int
+    interval: int
+    grid_points: int = 13
+    quadrature_order: int = 20
+    samples_per_block: int = 32
+    softening_m: float = 0.0
+
+    def __post_init__(self) -> None:
+        radii = tuple(self.radii_m)
+        object.__setattr__(self, "radii_m", radii)
+        if not radii or len(set(radii)) != len(radii):
+            raise ValueError("specify one or more distinct Maxwell sphere radii")
+        for radius in radii:
+            _positive("Maxwell sphere radius", radius)
+        if self.start_step < 0 or self.interval < 1 or self.samples_per_block < 1:
+            raise ValueError("invalid Maxwell sampling schedule")
+        if self.grid_points < 7 or self.grid_points % 2 == 0:
+            raise ValueError("Maxwell grid_points must be odd and at least 7")
+        if self.quadrature_order < 4:
+            raise ValueError("Maxwell quadrature_order must be at least 4")
+        if not math.isfinite(self.softening_m) or self.softening_m < 0:
+            raise ValueError("Maxwell potential softening must be finite and non-negative")
+
+
+@dataclass(frozen=True)
 class OutputConfig:
     trajectory_interval: int | None = None
     checkpoint_interval: int | None = None
@@ -574,6 +606,7 @@ class SimulationResult:
     collision_statistics: "CollisionStatistics" = field(
         default_factory=lambda: CollisionStatistics()
     )
+    maxwell_stress: "MaxwellStressResult | None" = None
 
 
 @dataclass(frozen=True)

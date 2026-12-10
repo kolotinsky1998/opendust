@@ -38,6 +38,11 @@ from opendust_jax.external_forces import (
     dust_orbit_forces_jax,
     ion_dust_forces_jax,
 )
+from opendust_jax.maxwell_stress import (
+    MaxwellSums,
+    finish_maxwell_stress,
+    sample_maxwell_potential,
+)
 from opendust_jax.models import (
     ArgonPresheathPlasmaSI,
     BOLTZMANN_J_K,
@@ -47,6 +52,7 @@ from opendust_jax.models import (
     DustParticleSI,
     FieldDrivenPlasmaSI,
     MaxwellianPlasmaSI,
+    MaxwellStressConfig,
     OutputConfig,
     PlaneDiagnosticConfig,
     PlasmaSI,
@@ -60,6 +66,7 @@ from opendust_jax.presheath import CylindricalSplineBackground
 from opendust_jax.pair_forces import softened_yukawa_forces
 from opendust_jax.physics import (
     background_force_N,
+    background_potential_V,
     dust_dust_forces_N,
     update_dust_charges_C,
 )
@@ -82,6 +89,7 @@ class _RunCarry(NamedTuple):
     collision_out_of_range: jax.Array
     collision_majorant_exceeded: jax.Array
     collision_operator_calls: jax.Array
+    maxwell: MaxwellSums
 
 
 def _merged_substep_schedule(
@@ -190,6 +198,7 @@ class OpenDustJAX:
         *,
         background: PolynomialBackgroundConfig | CylindricalSplineBackground | None = None,
         diagnostics: PlaneDiagnosticConfig | None = None,
+        maxwell_stress: MaxwellStressConfig | None = None,
         output: OutputConfig | None = None,
         collision_model: CollisionModel | None = None,
     ) -> None:
@@ -200,6 +209,7 @@ class OpenDustJAX:
             background if isinstance(background, PolynomialBackgroundConfig) else None
         )
         self.diagnostics = diagnostics
+        self.maxwell_stress = maxwell_stress
         self.output = output or OutputConfig()
         if isinstance(plasma, ArgonPresheathPlasmaSI):
             if not isinstance(background, CylindricalSplineBackground):
@@ -223,7 +233,7 @@ class OpenDustJAX:
                 "The OpenDustJAX CUDA FFI library is unavailable. Build it with "
                 "scripts/build_cuda_pair_forces.py on an NVIDIA GPU host."
             )
-        if diagnostics is not None and not jax.config.x64_enabled:
+        if (diagnostics is not None or maxwell_stress is not None) and not jax.config.x64_enabled:
             warnings.warn(
                 "JAX x64 is disabled; diagnostic temporal sums will use FP32. "
                 "Set JAX_ENABLE_X64=1 for FP64 accumulation.",
@@ -312,10 +322,57 @@ class OpenDustJAX:
             )
         else:
             self._transverse_axis = self._z_axis = jnp.zeros((0,), jnp.float32)
+        if maxwell_stress is not None:
+            self._prepare_maxwell_grids(maxwell_stress)
         # Keep compiled scan executables across run() calls.  Besides avoiding
         # needless recompilation in repeated production runs, this makes a
         # benchmark warm-up actually exclude JIT compilation from timing.
         self._compiled_chunks: dict[int, object] = {}
+
+    def _prepare_maxwell_grids(self, config: MaxwellStressConfig) -> None:
+        if not self.dust_particles:
+            raise ValueError("Maxwell stress requires at least one dust grain")
+        centers = np.array([dust.position_m for dust in self.dust_particles])
+        dust_radii = np.array([dust.radius_m for dust in self.dust_particles])
+        outer_radius = max(config.radii_m)
+        if min(config.radii_m) <= dust_radii.max():
+            raise ValueError("Maxwell spheres must enclose the dust grain surface")
+        distances = np.linalg.norm(centers[:, None] - centers[None, :], axis=-1)
+        np.fill_diagonal(distances, np.inf)
+        if np.any(distances <= outer_radius + dust_radii[None, :]):
+            raise ValueError("Maxwell spheres must exclude other dust grains")
+        extent = 1.15 * outer_radius
+        if (
+            np.any(np.linalg.norm(np.abs(centers[:, :2]) + extent, axis=1)
+                   > self.simulation.radius_m)
+            or np.any(np.abs(centers[:, 2]) + extent > self.simulation.height_m / 2)
+        ):
+            raise ValueError("Maxwell potential cubes must lie inside the simulation cylinder")
+        self._maxwell_radii = jnp.asarray(config.radii_m, dtype=jnp.float32)
+        self._maxwell_offsets = np.linspace(-extent, extent, config.grid_points)
+        offsets = np.stack(
+            np.meshgrid(*((self._maxwell_offsets,) * 3), indexing="ij"), axis=-1
+        )
+        self._maxwell_grid_shape = offsets.shape[:-1]
+        targets = centers[:, None, None, None, :] + offsets[None, ...]
+        self._maxwell_targets = jnp.asarray(targets.reshape(-1, 3), dtype=jnp.float32)
+        if isinstance(self.background, CylindricalSplineBackground):
+            potential, _ = self.background.potential_and_gradient(self._maxwell_targets)
+            _, gradient = self.background.potential_and_gradient(self._dust_positions)
+            field = -gradient
+        else:
+            potential = background_potential_V(
+                self._maxwell_targets, self._background_coefficients,
+                self.screening_length_m, self.superion_charge_C,
+            )
+            field = background_force_N(
+                self._dust_positions, jnp.ones(len(centers)), self._background_coefficients,
+                self.screening_length_m, self.superion_charge_C,
+            )
+        self._maxwell_background = np.asarray(potential).reshape(
+            len(centers), *self._maxwell_grid_shape
+        )
+        self._maxwell_background_field = np.asarray(field)
 
     def _resolve_charging_substeps(self) -> int:
         config = self.simulation.charging_subcycling
@@ -758,6 +815,20 @@ class OpenDustJAX:
                 carry.density_sum,
                 carry.sample_count,
             )
+        maxwell = carry.maxwell
+        if self.maxwell_stress is not None:
+            config = self.maxwell_stress
+            offset = next_state.step - config.start_step
+            maxwell = jax.lax.cond(
+                (offset >= 0) & (offset % config.interval == 0),
+                lambda sums: sample_maxwell_potential(
+                    sums, positions, next_state.dust_charges_C, self._dust_positions,
+                    self._maxwell_targets, self._maxwell_radii, self.screening_length_m,
+                    self.superion_charge_C, config.softening_m, config.samples_per_block,
+                ),
+                lambda sums: sums,
+                maxwell,
+            )
         if collision_counts is None:
             collision_counts = (
                 jnp.sum(collision_events.candidates, dtype=jnp.int32),
@@ -786,6 +857,7 @@ class OpenDustJAX:
             carry.collision_majorant_exceeded + collision_counts[5],
             carry.collision_operator_calls
             + jnp.asarray(collision_operator_calls, dtype=jnp.int32),
+            maxwell,
         )
 
     def _step(self, carry: _RunCarry, _: None):
@@ -1325,6 +1397,25 @@ class OpenDustJAX:
             raise ValueError("initial_state dust charge count does not match configuration")
 
         accumulator_dtype = jnp.float64 if jax.config.x64_enabled else jnp.float32
+        start_step = int(np.asarray(jax.device_get(state.step)))
+        maxwell_steps = np.empty(0, dtype=np.int64)
+        maxwell_shape = near_shape = (0,)
+        if self.maxwell_stress is not None:
+            config = self.maxwell_stress
+            first = max(config.start_step, start_step + 1)
+            first += (config.start_step - first) % config.interval
+            maxwell_steps = np.arange(first, start_step + self.simulation.steps + 1, config.interval)
+            if not maxwell_steps.size:
+                raise ValueError("Maxwell sampling schedule has no samples in this run")
+            blocks = math.ceil(maxwell_steps.size / config.samples_per_block)
+            maxwell_shape = (blocks, len(self.dust_particles), *self._maxwell_grid_shape)
+            near_shape = (blocks, len(self.dust_particles), len(config.radii_m), 3)
+        maxwell_sums = MaxwellSums(
+            jnp.zeros(maxwell_shape[0], dtype=jnp.int32),
+            jnp.zeros(maxwell_shape, dtype=accumulator_dtype),
+            jnp.zeros(maxwell_shape, dtype=accumulator_dtype),
+            jnp.zeros(near_shape, dtype=accumulator_dtype),
+        )
         grid_shape = (
             (len(self.diagnostics.planes), self.diagnostics.nz, self.diagnostics.nx)
             if self.diagnostics is not None else (0, 0)
@@ -1353,6 +1444,7 @@ class OpenDustJAX:
             jnp.asarray(0, jnp.int32),
             jnp.asarray(0, jnp.int32),
             jnp.asarray(0, jnp.int32),
+            maxwell_sums,
         )
         initial_orbit, initial_dust_dust, initial_external = self._dust_force_components(
             state.positions_m, state.dust_charges_C, initial_orbit_in
@@ -1449,7 +1541,6 @@ class OpenDustJAX:
                 np.empty(dust_shape + (3,), np.float32),
                 np.empty(dust_shape + (3,), np.float32),
             )
-        start_step = int(np.asarray(jax.device_get(state.step)))
         times = (start_step + np.arange(self.simulation.steps + 1)) * self.simulation.dt_s
         charges = np.concatenate(
             (np.asarray(jax.device_get(state.dust_charges_C))[None, :], concatenated[0]), axis=0
@@ -1458,6 +1549,18 @@ class OpenDustJAX:
         collection = np.concatenate((np.asarray(zero_collection)[None, ...], concatenated[2]), axis=0)
         dust_dust = np.concatenate((np.asarray(initial_dust_dust)[None, ...], concatenated[3]), axis=0)
         external = np.concatenate((np.asarray(initial_external)[None, ...], concatenated[4]), axis=0)
+
+        maxwell_result = None
+        if self.maxwell_stress is not None:
+            sums = jax.device_get(carry.maxwell)
+            if int(sums.counts.sum()) != maxwell_steps.size:
+                raise RuntimeError("Maxwell sampling count differs from its configured schedule")
+            indices = maxwell_steps - start_step
+            maxwell_result = finish_maxwell_stress(
+                self.maxwell_stress, self._maxwell_offsets, maxwell_steps, sums,
+                self._maxwell_background, self._maxwell_background_field,
+                charges[indices], orbit[indices], self.screening_length_m,
+            )
 
         diagnostic_files: tuple[Path, ...] = ()
         if self.diagnostics is not None:
@@ -1505,6 +1608,7 @@ class OpenDustJAX:
             dust_external_forces_N=external,
             coincident_pair_count=int(np.asarray(jax.device_get(carry.coincident_count + initial_coincident))),
             diagnostic_files=diagnostic_files,
+            maxwell_stress=maxwell_result,
             trajectory_steps=np.asarray(trajectory_steps, dtype=np.int64),
             trajectory_positions_m=(
                 np.stack(trajectory_positions) if trajectory_positions else None
