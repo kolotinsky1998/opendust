@@ -240,6 +240,13 @@ class ArgonNullCollisionModel:
         thermal_speed_m_s: float,
         dt_s: float,
     ) -> tuple[jax.Array, CollisionEvents]:
+        return self._sample(key, velocities_m_s, thermal_speed_m_s, dt_s, conditional=False)
+
+    def apply_with_conditional_impulse(self, key, velocities_m_s, thermal_speed_m_s, dt_s):
+        """Also return E[delta v | ion and sampled neutral velocities]."""
+        return self._sample(key, velocities_m_s, thermal_speed_m_s, dt_s, conditional=True)
+
+    def _sample(self, key, velocities_m_s, thermal_speed_m_s, dt_s, *, conditional):
         candidate_key, neutral_key, accept_key, channel_key, direction_key = jax.random.split(key, 5)
         count = velocities_m_s.shape[0]
         candidate_probability = -jnp.expm1(-self.maximum_frequency_s * dt_s)
@@ -275,7 +282,7 @@ class ArgonNullCollisionModel:
         scattered, _ = elastic_scatter_equal_mass(velocities_m_s, neutral, direction)
         updated = jnp.where(elastic[:, None], scattered, velocities_m_s)
         updated = jnp.where(charge_exchange[:, None], neutral, updated)
-        return updated, CollisionEvents(
+        events = CollisionEvents(
             candidates,
             elastic,
             charge_exchange,
@@ -283,6 +290,13 @@ class ArgonNullCollisionModel:
             out_of_range,
             majorant_exceeded,
         )
+        if conditional:
+            elastic_fraction = elastic_rate / jnp.where(total_rate > 0, total_rate, 1.0)
+            # Isotropic elastic scattering has mean outgoing velocity (v + u)/2.
+            real_probability = candidate_probability * (effective_rate / self.maximum_frequency_s)
+            mean_jump = -relative * (real_probability * (1 - 0.5 * elastic_fraction))[:, None]
+            return updated, events, mean_jump
+        return updated, events
 
 
 def presheath_preparation_speed_limit_m_s(

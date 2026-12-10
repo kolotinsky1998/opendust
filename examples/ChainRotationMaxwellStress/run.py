@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import sys
+from time import perf_counter
 
 import jax
 import numpy as np
@@ -63,6 +64,10 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--samples-per-block", type=int)
     parser.add_argument("--potential-softening-um", type=float, default=0.0)
     parser.add_argument("--smoke", action="store_true", help="Small CPU exercise, not a physics run")
+    parser.add_argument("--momentum-balance", action="store_true",
+                        help="Compare direct, control-volume and conditional ion forces")
+    parser.add_argument("--particle-id", type=int, default=1)
+    parser.add_argument("--block-steps", type=int, nargs="+")
     return parser.parse_args()
 
 
@@ -147,7 +152,19 @@ def run(args: argparse.Namespace) -> tuple[Path, Path]:
         output=OutputConfig(checkpoint_path=args.output / "structure_restart.npz"),
     )
     print(f"Running {steps} main steps, burn-in {burn_in}", flush=True)
-    result = engine.run()
+    observer = None
+    if getattr(args, "momentum_balance", False):
+        from examples.ChainRotationMaxwellStress.momentum_balance import MomentumBalance
+        observer = MomentumBalance(case, args.particle_id, args.sphere_radii_um)
+        block_sizes = args.block_steps or ((2, 4) if args.smoke else (32, 64, 128))
+        if min(block_sizes) < 1 or (steps - burn_in + 1) // max(block_sizes) < 4:
+            raise ValueError("each block size must allow at least four full post-burn-in blocks")
+    start = perf_counter()
+    result = engine.run(multirate_observer=observer)
+    production_wall_s = perf_counter() - start
+    if observer is not None:
+        observer.save(args.output, burn_in, block_sizes)
+
     field = np.asarray([plasma.electric_field.value_V_m(z) for z in positions[:, 2]])
     inputs = dict(
         times_s=result.times_s,
@@ -171,10 +188,14 @@ def run(args: argparse.Namespace) -> tuple[Path, Path]:
         "dust_particles": [asdict(grain) for grain in dust],
         "dust_material": asdict(material),
         "burn_in_step": burn_in,
+        "production_wall_s": production_wall_s,
         "ion_plasma_period_s": 2 * np.pi / recommendation.ion_plasma_frequency_s,
         "background_fingerprint": background.fingerprint,
         "orbit_stationarity_warning": bool(np.any(summary["stationarity_warning_orbit_force_N"])),
     }
+    if observer is not None:
+        metadata["momentum_balance"] = dict(particle_id=args.particle_id, block_steps=block_sizes,
+                                            radii_m=observer.radii.tolist())
     if maxwell is not None:
         stress = result.maxwell_stress
         assert stress is not None

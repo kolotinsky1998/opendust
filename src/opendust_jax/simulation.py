@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from fractions import Fraction
+from functools import partial
 import math
 from pathlib import Path
 from typing import NamedTuple
@@ -1129,7 +1130,7 @@ class OpenDustJAX:
         history = (charges, orbit, collection_force, dust_dust, dust_external)
         return next_carry, history
 
-    def _step_multirate(self, carry: _RunCarry, _: None):
+    def _step_multirate(self, carry: _RunCarry, _: None, *, observer=None):
         """Advance one outer ion-ion step on the merged collision/charge grid."""
         state = carry.state
         next_key, base_step_key = jax.random.split(state.prng_key)
@@ -1188,14 +1189,15 @@ class OpenDustJAX:
                         zero_count,
                         zero_count,
                         jnp.asarray(1, jnp.int32),
-                    )
+                    ), None
                 if isinstance(self.plasma, ArgonPresheathPlasmaSI):
-                    updated, events = self.collision_model.apply(
-                        collision_key,
-                        current_velocity,
-                        self.plasma.ion_thermal_speed_m_s,
-                        self.collision_dt_s,
-                    )
+                    args = (collision_key, current_velocity, self.plasma.ion_thermal_speed_m_s,
+                            self.collision_dt_s)
+                    if observer is None:
+                        updated, events = self.collision_model.apply(*args)
+                        mean_jump = None
+                    else:
+                        updated, events, mean_jump = self.collision_model.apply_with_conditional_impulse(*args)
                     return updated, (
                         jnp.sum(events.candidates, dtype=jnp.int32),
                         jnp.sum(events.elastic, dtype=jnp.int32),
@@ -1204,7 +1206,7 @@ class OpenDustJAX:
                         jnp.sum(events.out_of_range, dtype=jnp.int32),
                         jnp.sum(events.majorant_exceeded, dtype=jnp.int32),
                         jnp.asarray(1, jnp.int32),
-                    )
+                    ), mean_jump
                 return current_velocity, (
                     zero_count,
                     zero_count,
@@ -1213,7 +1215,7 @@ class OpenDustJAX:
                     zero_count,
                     zero_count,
                     zero_count,
-                )
+                ), None
 
             def skip_collision(current_velocity):
                 return current_velocity, (
@@ -1224,17 +1226,21 @@ class OpenDustJAX:
                     zero_count,
                     zero_count,
                     zero_count,
-                )
+                ), (jnp.zeros_like(current_velocity) if observer is not None else None)
 
-            velocities, counts = jax.lax.cond(
+            before_positions, before_velocity, before_charges = positions, velocities, charges
+            collision_result = jax.lax.cond(
                 collision_index >= 0,
                 apply_collision,
                 skip_collision,
                 velocities,
             )
+            velocities, counts, mean_jump = collision_result
             half_velocity = velocities + 0.5 * segment_dt * (
                 fast_force / self.superion_mass_kg
             )
+            outgoing_velocity = half_velocity
+            after_collision = velocities
             drifted = positions + segment_dt * half_velocity
             if isinstance(self.plasma, ArgonPresheathPlasmaSI):
                 drifted, half_velocity = self._reflect_presheath_side(
@@ -1296,6 +1302,14 @@ class OpenDustJAX:
                 0.0,
                 0.5 * segment_dt * next_fast / self.superion_mass_kg,
             )
+            observation = None
+            if observer is not None:
+                observation = observer.segment(
+                    self, segment_dt, before_positions, before_velocity, before_charges,
+                    after_collision, mean_jump, outgoing_velocity, drifted, half_velocity,
+                    invalid, positions, velocities, charges, fast_force, next_fast,
+                    ownership,
+                )
             return (
                 positions,
                 velocities,
@@ -1309,7 +1323,7 @@ class OpenDustJAX:
                 out_of_range_count + counts[4],
                 majorant_exceeded_count + counts[5],
                 operator_calls + counts[6],
-            ), None
+            ), observation
 
         initial_inner = (
             state.positions_m,
@@ -1325,7 +1339,7 @@ class OpenDustJAX:
             zero_count,
             zero_count,
         )
-        final_inner, _ = jax.lax.scan(
+        final_inner, observations = jax.lax.scan(
             fast_segment,
             initial_inner,
             (
@@ -1386,9 +1400,17 @@ class OpenDustJAX:
             operator_calls,
         )
         history = (charges, orbit, collection_force, dust_dust, dust_external)
+        if observer is not None:
+            history += (observer.outer_step(self, observations, orbit - orbit_in, orbit, collection_force),)
         return next_carry, history
 
-    def run(self, initial_state: SimulationState | None = None) -> SimulationResult:
+    def run(self, initial_state: SimulationState | None = None, *, multirate_observer=None) -> SimulationResult:
+        if multirate_observer is not None and (
+            self.simulation.collision_subcycling is None
+            or not isinstance(self.plasma, ArgonPresheathPlasmaSI) or not self.dust_particles
+        ):
+            raise ValueError("segment observations require multirate argon dynamics with dust")
+        compiled_chunks = self._compiled_chunks if multirate_observer is None else {}
         state = initial_state if initial_state is not None else self.initial_state()
         expected_shape = (self.simulation.particle_count, 3)
         if state.positions_m.shape != expected_shape or state.velocities_m_s.shape != expected_shape:
@@ -1465,7 +1487,7 @@ class OpenDustJAX:
         completed = 0
         while completed < self.simulation.steps:
             chunk = min(base_chunk, self.simulation.steps - completed)
-            if chunk not in self._compiled_chunks:
+            if chunk not in compiled_chunks:
                 step_function = (
                     self._step_multirate
                     if self.simulation.collision_subcycling is not None
@@ -1475,10 +1497,12 @@ class OpenDustJAX:
                         else self._step
                     )
                 )
+                if multirate_observer is not None:
+                    step_function = partial(step_function, observer=multirate_observer)
                 def run_chunk(value, *, _length=chunk):
                     return jax.lax.scan(step_function, value, xs=None, length=_length)
-                self._compiled_chunks[chunk] = jax.jit(run_chunk)
-            carry, chunk_history = self._compiled_chunks[chunk](carry)
+                compiled_chunks[chunk] = jax.jit(run_chunk)
+            carry, chunk_history = compiled_chunks[chunk](carry)
             chunk_collision_counts = [
                 int(np.asarray(value))
                 for value in jax.device_get(
@@ -1511,6 +1535,9 @@ class OpenDustJAX:
                 collision_operator_calls=zero_count,
             )
             host_history = tuple(np.asarray(x) for x in jax.device_get(chunk_history))
+            if multirate_observer is not None:
+                multirate_observer.record(host_history[-1])
+                host_history = host_history[:-1]
             histories.append(host_history)
             completed += chunk
             global_step = int(np.asarray(jax.device_get(carry.state.step)))
