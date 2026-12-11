@@ -55,6 +55,7 @@ def arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=HERE / "evaluation_027.json")
     parser.add_argument("--output", type=Path, required=True, help="Output directory")
+    parser.add_argument("--seed", type=int, help="Production RNG seed (default: preset seed)")
     parser.add_argument("--background", type=Path, help="Reuse a compatible presheath NPZ")
     parser.add_argument("--maxwell", action="store_true", help="Enable 3-D potential sampling")
     parser.add_argument("--sphere-radii-um", type=float, nargs="+", default=(100, 150, 250))
@@ -129,7 +130,8 @@ def run(args: argparse.Namespace) -> tuple[Path, Path]:
     collision_subcycling, recommendation, _ = _safe_collision_configuration(plasma, collision_model)
     production = SimulationConfigSI(
         steps=steps, dt_s=dt, collision_subcycling=collision_subcycling,
-        charging_subcycling=ChargingSubcyclingConfig(), **common,
+        charging_subcycling=ChargingSubcyclingConfig(),
+        **{**common, "seed": common["seed"] if getattr(args, "seed", None) is None else args.seed},
     )
     args.output.mkdir(parents=True, exist_ok=True)
     if args.background is None:

@@ -422,7 +422,9 @@ class OpenDustJAX:
         if saved_plasma != asdict(self.plasma):
             raise ValueError("presheath background plasma configuration does not match")
         saved_simulation = metadata.get("simulation", {})
-        for name in ("radius_m", "height_m", "particle_count", "seed"):
+        # The background fingerprint retains its preparation seed. Independent
+        # production trajectories may sample the same fixed background.
+        for name in ("radius_m", "height_m", "particle_count"):
             if saved_simulation.get(name) != getattr(self.simulation, name):
                 raise ValueError(f"presheath background {name} does not match")
         expected_softening = self.simulation.softening_m or 1.0e-3 * self.plasma.screening_length_m

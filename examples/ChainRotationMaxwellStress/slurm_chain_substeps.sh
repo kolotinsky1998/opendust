@@ -20,6 +20,19 @@ REPO_DIR="$(cd "$EXAMPLE_DIR/../.." && pwd)"
 PYTHON_EXECUTABLE="${OPENDUST_PYTHON:-python3}"
 OUTPUT_DIR="$EXAMPLE_DIR/results/chain_substeps_027_${SLURM_JOB_ID:?SLURM_JOB_ID is not set}"
 
+# Array tasks share the completed reference background but start fresh trajectories.
+if [[ -n "${SLURM_ARRAY_TASK_ID:-}" ]]; then
+  if (( $# )); then
+    echo "Array mode uses the reference preset. Set OPENDUST_REFERENCE_DIR to select its directory." >&2
+    exit 2
+  fi
+  REFERENCE_DIR="${OPENDUST_REFERENCE_DIR:-$EXAMPLE_DIR/results/chain_substeps_027_4609009}"
+  BASE_SEED="${OPENDUST_SEED_BASE:-739328}"
+  TASK_SEED=$((BASE_SEED + SLURM_ARRAY_TASK_ID))
+  OUTPUT_DIR="$EXAMPLE_DIR/results/repeats_${SLURM_ARRAY_JOB_ID:?}/seed_$TASK_SEED"
+  set -- --background "$REFERENCE_DIR/presheath_background.npz" --seed "$TASK_SEED"
+fi
+
 if type module >/dev/null 2>&1; then
   module load cuda/12.9
 fi
