@@ -227,12 +227,17 @@ tail -f results_updated_forces_batch/worker_logs/*.log
 
 `async_constant_optimization_config.json` is the separate successor to the
 synchronous quadratic-field search above.  It leaves all earlier result
-directories untouched and writes to `results_updated_forces_async_constant/`.
+directories untouched and writes to `results_async_constant_substeps_2p17/`.
 The physical and optimization choices are:
 
-- `262144 = 2^18` superions in every production stage;
+- `131072 = 2^17` superions in every production stage;
 - two BO coordinates only: `T_e` in `3--6 eV` and `n_0` in
-  `5e13--2e15 m^-3` (logarithmic density coordinate);
+  `2.5e13--2e15 m^-3` (logarithmic density coordinate);
+- all eight orbital force vectors are integrated on the ion substeps. Each
+  main step uses both screened half-kicks, with the post-reinjection kick
+  omitted for a replaced ion. The background is added once and the collection
+  impulse remains separate. The field updates, BO score and its bootstrap
+  uncertainty use these histories;
 - fixed electron sticking probability `s_e = 1`;
 - four constant-field stages per plasma point.  Stage 1 starts at Mach 0.5;
   after each stage the next field is
@@ -264,8 +269,8 @@ Monitor the coordinator and individual workers with:
 ```bash
 squeue -u "$USER"
 tail -f slurm-<job_id>.out
-tail -f results_updated_forces_async_constant/optimization.log
-tail -f results_updated_forces_async_constant/worker_logs/*.log
+tail -f results_async_constant_substeps_2p17/optimization.log
+tail -f results_async_constant_substeps_2p17/worker_logs/*.log
 ```
 
 ## Outputs

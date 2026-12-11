@@ -56,6 +56,7 @@ from opendust_jax.article_reproduction import (
     fit_required_field_constrained,
     save_iteration_artifact,
 )
+from opendust_jax.substep_forces import SubstepOrbitForces
 from opendust_jax.models import (
     BOLTZMANN_J_K,
     COULOMB_CONSTANT,
@@ -146,6 +147,7 @@ class OptimizationConfig:
     final_validation_count: int = 1
     combined_physical_vertical_objective: bool = False
     horizontal_objective_only: bool = False
+    substep_orbit_forces: bool = False
 
     @property
     def dust_radius_m(self) -> float:
@@ -216,6 +218,8 @@ VERTICAL_CONFIG_FIELDS = {
 
 def config_payload(config: OptimizationConfig) -> dict[str, Any]:
     value = asdict(config)
+    if not config.substep_orbit_forces:
+        value.pop("substep_orbit_forces")
     if not config.horizontal_objective_only:
         # Preserve fingerprints of all pre-existing vertical workflows.
         value.pop("horizontal_objective_only", None)
@@ -306,12 +310,10 @@ def load_config(path: Path) -> OptimizationConfig:
             raise ValueError("quadratic maximum field must exceed 1 V/m")
     elif config.inner_iterations != 6:
         raise ValueError("legacy Bayesian workflow requires exactly six inner stages")
-    required_particles = 2**18 if config.field_model == "constant" else 2**17
-    if config.particle_count != required_particles:
+    supported_counts = (2**17, 2**18) if config.field_model == "constant" else (2**17,)
+    if config.particle_count not in supported_counts:
         raise ValueError(
-            "production Bayesian workflow requires exactly "
-            f"2^{int(math.log2(required_particles))} superions for "
-            f"field_model={config.field_model!r}"
+            f"supported production particle counts for {config.field_model!r}: {supported_counts}"
         )
     maximum_evaluations = 256 if config.batch_mode else 64
     if config.max_evaluations <= 0 or config.max_evaluations > maximum_evaluations:
@@ -1173,7 +1175,17 @@ def run_stage(
             checkpoint_path=prefix.with_name(prefix.name + "_restart.npz")
         ),
     )
-    result = engine.run()
+    if config.substep_orbit_forces:
+        observer = SubstepOrbitForces()
+        result = engine.run(multirate_observer=observer)
+        # The initial frame precedes the first impulse. Collection is already
+        # accumulated by the integrator and remains a separate force history.
+        orbit_history = np.concatenate([result.dust_orbit_forces_N[:1], *observer.chunks])
+        if orbit_history.shape != result.dust_orbit_forces_N.shape or not np.isfinite(orbit_history).all():
+            raise ValueError("invalid substep orbit force history")
+        result = replace(result, dust_orbit_forces_N=orbit_history)
+    else:
+        result = engine.run()
     jax.block_until_ready(result.final_state.positions_m)
     summary = grid_workflow.summarize_result(
         result, burn_in_step, dt_s, input_field, config

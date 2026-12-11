@@ -124,7 +124,9 @@ def test_async_constant_configuration_is_two_dimensional_and_fixed_sticking():
     )
     assert value.field_model == "constant"
     assert value.inner_iterations == value.minimum_inner_iterations == 4
-    assert value.particle_count == 2**18
+    assert value.particle_count == 2**17
+    assert value.substep_orbit_forces
+    assert value.density_bounds_m3 == (2.5e13, 2.0e15)
     assert value.horizontal_objective_only
     assert value.electron_sticking_bounds == (1.0, 1.0)
     assert value.initial_electron_sticking_probability == 1.0
