@@ -1,0 +1,188 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[a4paper,top=22mm,bottom=23mm,left=23mm,right=23mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{newtxtext,newtxmath}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{siunitx}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[font=small,labelfont=bf,labelsep=period]{caption}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+\sisetup{separate-uncertainty=true,per-mode=symbol}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5.2pt}
+\setlist{nosep,leftmargin=5mm}
+\definecolor{rulegray}{HTML}{B5B5B5}
+\renewcommand{\figurename}{Supplementary Fig.}
+
+\newcommand{\vect}[1]{\boldsymbol{#1}}
+\newcommand{\R}{\vect R}
+\newcommand{\E}{\vect E}
+\newcommand{\F}{\vect F}
+\newcommand{\J}{\vect J}
+\newcommand{\I}{\vect I}
+\newcommand{\uu}{\vect u}
+\newcommand{\diag}{\operatorname{diag}}
+\newcommand{\dd}{\mathrm d}
+\begin{document}
+
+{\sffamily\bfseries\LARGE Supplementary Information}\par
+\vspace{4mm}
+\hrule height 0.6pt
+\vspace{8mm}
+
+\section*{Force reconstruction from displaced particle configurations}
+
+For each of the 17 configurations, we hold all eight particles fixed and average their charges and forces after the plasma reaches a stationary state.
+
+Particles are indexed from top to bottom, with increasing $z$ directed downwards. We set $x_i^0=y_i^0=0$ and translate the measured mean heights over 167--177\,s by a common offset so that their mean is $-0.4215$\,mm, the midpoint of the interval $[-2.605,1.762]$\,mm.
+\begin{center}\small
+\begin{tabular}{@{}lrrrrrrrr@{}}\toprule
+Particle $i$&1&2&3&4&5&6&7&8\\\midrule
+$z_i^0$ (mm)&$-1.8221$&$-1.3868$&$-1.0009$&$-0.6189$&$-0.2291$&0.1521&0.5485&0.9852\\\bottomrule
+\end{tabular}
+\end{center}
+For each configuration $\R$, the simulation provides the signed mean charge $q_i$ (C) and the mean force $\vect P_i=\F_i^{\rm plasma}+\F_i^{\rm dust}$ (N) on particle $i$.
+
+We take the horizontal trap to have potential $\Phi_\perp=\kappa(x^2+y^2)/2$ and the vertical \emph{field} to be quadratic in $\zeta=z-z_\star$, with a fixed laboratory origin $z_\star$. The field and its spatial derivative at particle $i$ are
+\begin{equation}
+  \label{eq:f1}
+\E(\vect r)=
+\begin{pmatrix}-\kappa x\\-\kappa y\\E_0+E_1\zeta+E_2\zeta^2\end{pmatrix},
+\qquad G_i=\left.\frac{\partial\E}{\partial\vect r}\right|_{\vect r_i^0}
+=\diag(-\kappa,-\kappa,E_1+2E_2\zeta_i^0).
+\end{equation}
+Here $E_0$, $E_1$ and $E_2$ have units of V\,m$^{-1}$, V\,m$^{-2}$ and V\,m$^{-3}$, respectively. For confinement $q_i^0\kappa>0$, so a negative dust charge requires $\kappa<0$ in this convention. The total force is
+\begin{equation}
+  \label{eq:f2}
+{\F_i(\R)=\vect P_i(\R)+q_i(\R)\E(\vect r_i)+m_i g\,\vect e_z.}
+\end{equation}
+Equation~\eqref{eq:f2} assumes that $\vect P_i$ excludes the imposed electric force and that the additional field leaves the simulated plasma and charges unchanged. Gravity cancels from force differences. The reference is an equilibrium if $\F_i^0=0$ within the simulation uncertainty for every particle.
+
+Stack coordinates in file order $\R=(x_1,y_1,z_1,\ldots,x_8,y_8,z_8)^{\mathsf T}$ and forces in the same order. Let $\uu=\R-\R^0$. For a differentiable force, the full Jacobian $\J$ consists of $8\times8$ blocks of size $3\times3$. Row $i\alpha$ denotes the force measured on particle $i$ along $\alpha$, and column $j\beta$ denotes the imposed displacement.
+\begin{equation}
+  \label{eq:f3}
+{J_{i\alpha,j\beta}=
+\left.\frac{\partial P_{i\alpha}}{\partial r_{j\beta}}\right|_0
++E_{i\alpha}^0\left.\frac{\partial q_i}{\partial r_{j\beta}}\right|_0
++\delta_{ij}q_i^0(G_i)_{\alpha\beta}.}
+\end{equation}
+The first term includes all charge-dependent forces already resolved by the plasma solver. The second converts the measured charge change into an external force, even on a stationary particle. Only motion of the receiving particle changes its local imposed field. For example,
+\begin{align}
+J_{iz,jx}&=P_{iz,jx}'+E_z(z_i^0)q_{i,jx}',\\
+J_{iz,jz}&=P_{iz,jz}'+E_z(z_i^0)q_{i,jz}'
++\delta_{ij}q_i^0(E_1+2E_2\zeta_i^0).
+\end{align}
+Primes denote derivatives with respect to the indicated coordinate at the reference. Horizontal rows receive the local trap contribution $-q_i^0\kappa$ on their diagonal. No reciprocity constraint is imposed.
+
+Run 0 is the reference. Runs $j$ and $8+j$ displace particle $j=1,\ldots,8$ along $+x$ and $+z$, respectively. The step is $h=(z_8^0-z_1^0)/21=1.336837995\times10^{-4}$\,m. For a run $s$ displacing $j\beta$, compute the entire column in N\,m$^{-1}$ as
+\begin{equation}
+  \label{eq:f6}
+{\widehat{\J}^{+}_{i,j\beta}(h)=
+\frac{\vect P_i^s-\vect P_i^0}{h}
++\E_i^0\frac{q_i^s-q_i^0}{h}
++\delta_{ij}q_i^s\frac{\E(\vect r_i^0+h\vect e_\beta)-\E_i^0}{h}.}
+\end{equation}
+Here $\widehat{\J}^{+}_{i,j\beta}$ is a three-component column. Using $q_i^s$ in the last term makes \eqref{eq:f6} exactly equal to $(\F_i^s-\F_i^0)/h$, including the finite product of field and charge changes. Keep all eight receiving particles, including those far from $j$.
+
+Rotational symmetry about the $z$ axis makes displacements along $x$ and $y$ equivalent. We therefore simulated displacements only along $x$ and $z$. For each particle $j$, we reconstruct the $+y$ column by rotating every force increment in the $+x$ column by $\pi/2$ about $z$, giving $(\Delta F_x,\Delta F_y,\Delta F_z)\mapsto(-\Delta F_y,\Delta F_x,\Delta F_z)$. The charge increments are invariant under this rotation. The 17 configurations thus determine all 24 forward-response columns.
+
+For a smooth response, $M\ddot{\uu}+\gamma M\dot{\uu}=\F^0+\J\uu$ to first order, where $M=\diag(m_1,\ldots,m_8)\otimes\I_3$. The dynamical matrix used in the spectral model is $D=-M^{-1}\J$ in s$^{-2}$.
+
+For a smooth response with axial and mirror symmetry, the signed matrix in axis order reduces to
+\[
+ \J_{\rm axes}=
+ \begin{pmatrix}J_\perp&0&0\\0&J_\perp&0\\0&0&J_{zz}\end{pmatrix},
+ \qquad J_\perp,J_{zz}\in\mathbb R^{8\times8}.
+\]
+We extend the two-particle model of Sametov et al.~\cite{sametov2024} to seven adjacent pairs. A transverse offset changes the charge of the lower particle in a pair. We allow this charge change to affect the vertical force on that particle and on the next particle below it.
+
+For bond $b=(b,b+1)$, set $v_{\alpha b}=u_{b+1,\alpha}-u_{b,\alpha}$ for $\alpha=x,y$. The transverse separation $a_b=\sqrt{v_{xb}^2+v_{yb}^2}$ is invariant under rotations about $z$. In the axis-grouped order $(\uu_x,\uu_y,\uu_z)$, the extended force law is
+\begin{equation}
+  \label{eq:f7}
+\begin{pmatrix}\delta\F_x\\\delta\F_y\\\delta\F_z\end{pmatrix}
+\simeq
+\begin{pmatrix}
+J_{xx}&J_{xy}&J_{xz}&0\\
+J_{yx}&J_{yy}&J_{yz}&0\\
+J_{zx}&J_{zy}&J_{zz}&B
+\end{pmatrix}
+\begin{pmatrix}\uu_x\\\uu_y\\\uu_z\\\vect a\end{pmatrix}.
+\end{equation}
+The first three block columns form the signed $24\times24$ matrix. The $8\times7$ matrix $B$ relates the seven transverse separations $\vect a=(a_1,\ldots,a_7)^{\mathsf T}$ to vertical forces, with coefficients in N\,m$^{-1}$.
+
+Define $c_b=\partial q_{b+1}/\partial a_b|_{0^+}$ and $p_{ib}=\partial P_{iz}/\partial a_b|_{0^+}$ for the even response. If only particle $b+1$ changes charge directly and its modified interaction reaches $b+2$, the restricted model gives
+\begin{equation}
+  \label{eq:f8}
+ B_{ib}=\delta_{i,b+1}\big[p_{b+1,b}+E_z(z_{b+1}^0)c_b\big]
+ +\delta_{i,b+2}\,p_{b+2,b}.
+\end{equation}
+Omit the last term for $b=7$. The change of force on $b+2$ is already in its simulated force. If its own charge also varies, add $E_z(z_{b+2}^0)\partial q_{b+2}/\partial a_b$.
+
+For any output $Y$ (charge or vertical force), use $L_j=(Y_j^+-Y_j^-)/(2h)$ and $A_j=(Y_j^++Y_j^--2Y^0)/(2h)$, where $\pm$ denotes opposite shifts of particle $j$ along the same transverse axis. A positive shift alone gives $L_j+A_j$. A rotation by $\pi$ about $z$ gives $Y_j^-=Y_j^+$, so $L_j=0$ and $A_j=(Y_j^+-Y^0)/h$. If the contributions of adjacent bonds are additive, their even response coefficients $C_b$ satisfy
+\begin{equation}
+  \label{eq:f9}
+ A_j=C_{j-1}+C_j,\qquad C_0=C_8=0,\qquad C_j=A_j-C_{j-1}\quad(1\le j\le7).
+\end{equation}
+Check $A_8=C_7$ or fit all eight equations by weighted least squares. Apply \eqref{eq:f9} separately to each output. Use total-force slopes directly or combine separate charge and simulated-force slopes once via \eqref{eq:f8}.
+
+The step $h$ equals one third of the mean spacing. Comparing $A_j$ at $h$, $h/2$ and $h/4$ distinguishes a smooth even response, for which $A_j=O(h)$, from a term proportional to the displacement modulus, for which $A_j$ approaches a non-zero constant.
+
+\clearpage
+\section*{Velocity spectra from the reconstructed force matrix}
+
+We generalise the spectral response of two particles in equations (10) and (11) of Sametov et al.~\cite{sametov2024} to the eight-particle chain. For identical particles of mass $m_d=1.0781\times10^{-13}$\,kg, we set $D_x=D_y=-J_\perp/m_d$, $D_z=-J_{zz}/m_d$ and $K=B/m_d$. The vertical response to a transverse offset enters through $K$ alone. We measure displacements about the stationary mean and subtract the mean transverse separation of each pair, $\delta\vect a=\vect a-\langle\vect a\rangle$. The equations for the fluctuations are
+\begin{align}
+ \ddot{\uu}_\alpha+\gamma\dot{\uu}_\alpha+D_\alpha\uu_\alpha
+ &=\vect\eta_\alpha,\qquad \alpha=x,y,\\
+ \ddot{\uu}_z+\gamma\dot{\uu}_z+D_z\uu_z
+ &=\vect\eta_z+K\,\delta\vect a .
+\end{align}
+The neutral gas acts on all particles through independent Gaussian white accelerations with the same temperature $T=300$\,K and Epstein damping rate $\gamma=24.03$\,s$^{-1}$. For $\alpha,\beta\in\{x,y,z\}$,
+\begin{equation}
+ \langle\eta_{i\alpha}(t)\eta_{j\beta}(t')\rangle
+ =S_0\,\delta_{ij}\delta_{\alpha\beta}\delta(t-t'),\qquad
+ S_0=\frac{2\gamma k_{\rm B}T}{m_d}=1.846\times10^{-6}\ {\rm m^2\,s^{-3}} .
+\end{equation}
+We use the two-sided spectral density $S_w(\omega)=\int_{-\infty}^{\infty}\langle\vect w(t+\tau)\vect w(t)^{\mathsf T}\rangle
+\exp(-{\rm i}\omega\tau)\,\dd\tau$ for a centred real vector process $\vect w$. For stable dynamics, the displacement response to a unit acceleration and the horizontal displacement spectra are
+\begin{equation}
+ H_\alpha(\omega)=\big[D_\alpha-\omega^2\I_8+{\rm i}\gamma\omega\I_8\big]^{-1},
+ \qquad S_{u_\alpha}=S_0H_\alpha H_\alpha^\dagger\quad(\alpha=x,y),
+\end{equation}
+where $\dagger$ denotes the conjugate transpose and the response formula also applies to $z$.
+
+To predict the transverse forcing from the simulated forces and charges, we integrate equation (10) for both horizontal axes with independent noise and discard the transient. At each time step we calculate $a_b(t)$ from the two relative displacements defined above equation~\eqref{eq:f7}. For comparison with experiment, the same calculation can be applied directly to the measured horizontal trajectories. We form the modulus in the time domain before taking the Fourier transform. For $L$ segments of $N$ samples with time step $\Delta t$ and Hann window $w_n$, the cross-spectral estimate is
+\begin{equation}
+ \vect A_{\ell k}=\sum_{n=0}^{N-1}w_n\,\delta\vect a_{\ell n}
+ e^{-2\pi{\rm i}kn/N},\qquad
+ \widehat S_a(\omega_k)=
+ \frac{\Delta t\sum_{\ell=1}^{L}\vect A_{\ell k}\vect A_{\ell k}^\dagger}
+ {L\sum_{n=0}^{N-1}w_n^2},\qquad
+ \omega_k=\frac{2\pi k}{N\Delta t}.
+\end{equation}
+For the 10\,s experimental record, $\Delta t=5$\,ms, $N=500$ and 50\% overlap give seven segments. The off-diagonal entries of $S_a$ retain correlations between pairs sharing a particle. Since $\vect\eta_z$ is independent of the horizontal motion, the vertical displacement spectrum is
+\begin{equation}
+ S_{u_z}(\omega)=H_z(\omega)
+ \big[S_0\I_8+K S_a(\omega)K^{\mathsf T}\big]H_z^\dagger(\omega).
+\end{equation}
+The second term in brackets is the chain analogue of the additional forcing in equation (11) of ref.~\cite{sametov2024}. Here the transverse input is the radial separation, whereas the two-particle expression uses separate Cartesian moduli.
+
+For particle $i$ and axis $\alpha$, the velocity spectrum and its dimensionless normalisation in Figs.~6 and 7 of ref.~\cite{sametov2024} are
+\begin{equation}
+ G_{V_i}^{(\alpha)}(\omega)=\omega^2[S_{u_\alpha}(\omega)]_{ii},
+ \qquad G_{V_i}^{*(\alpha)}(\omega)=\frac{\gamma^2}{S_0}G_{V_i}^{(\alpha)}(\omega)
+ =\frac{m_d\gamma}{2k_{\rm B}T}G_{V_i}^{(\alpha)}(\omega).
+\end{equation}
+We plot $G_{V_i}^{*(\alpha)}$ against positive angular frequency $\omega$ (s$^{-1}$) without doubling the ordinates. The mean kinetic energy follows from the unnormalised spectrum as $\langle E_{i\alpha}\rangle=m_d(2\pi)^{-1}\int_0^\infty G_{V_i}^{(\alpha)}(\omega)\,\dd\omega$.
+
+\begin{thebibliography}{1}
+  \bibitem{sametov2024} Sametov, E. A., Kolotinskii, D. A., Lisin, E. A. \& Timofeev, A. V. Influence of wake field inhomogeneity on the vibrational spectra of two dust particles in a plasma with an ion flow. \textit{Phys. Plasmas} \textbf{31}, 123705 (2024).
+\end{thebibliography}
+\end{document}

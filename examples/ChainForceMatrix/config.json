@@ -1,0 +1,14 @@
+{
+  "electron_temperature_eV": 3.2,
+  "reference_density_m3": 4e13,
+  "neutral_temperature_K": 300.0,
+  "pressure_Pa": 11.5,
+  "dust_diameter_m": 5.17e-6,
+  "dust_density_kg_m3": 1490.0,
+  "gravity_m_s2": 9.81,
+  "gamma_s": 24.0305,
+  "radial_frequency_Hz": 8.0,
+  "preliminary_ions": 131072,
+  "production_ions": 262144,
+  "spectra": {"dt_s": 0.005, "samples": 2000, "segment": 500, "seed": 712081}
+}
