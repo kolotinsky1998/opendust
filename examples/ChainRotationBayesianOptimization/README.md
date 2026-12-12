@@ -227,12 +227,14 @@ tail -f results_updated_forces_batch/worker_logs/*.log
 
 `async_constant_optimization_config.json` is the separate successor to the
 synchronous quadratic-field search above.  It leaves all earlier result
-directories untouched and writes to `results_async_constant_substeps_2p17/`.
+directories untouched and writes to `results_async_constant_substeps_2p17_signed_radial/`.
 The physical and optimization choices are:
 
 - `131072 = 2^17` superions in every production stage;
 - two BO coordinates only: `T_e` in `3--6 eV` and `n_0` in
   `2.5e13--2e15 m^-3` (logarithmic density coordinate);
+- the radial target is the outward-positive projection of the measured normal
+  force vector. In the updated table all eight targets point inward;
 - all eight orbital force vectors are integrated on the ion substeps. Each
   main step uses both screened half-kicks, with the post-reinjection kick
   omitted for a replaced ion. The background is added once and the collection
@@ -264,13 +266,38 @@ export OPENDUST_PYTHON="$(command -v python)"
 ./submit_async_constant_optimization.sh
 ```
 
+To start the signed-radial search from completed points in
+`results_async_constant_substeps_2p17/`, use the following command in the same
+environment and directory:
+
+```bash
+./submit_async_constant_optimization.sh --reuse-previous
+```
+
+For a source elsewhere, append its absolute path after `--reuse-previous`.
+If the unsigned job is still running, keep its checkout and configuration
+available to its workers and run this command from an updated separate checkout.
+The import takes a one-time snapshot of completed evaluations. To include the
+last workers' results, wait for them to finish before importing.
+
+Before submitting the GPU job, the importer checks the experimental CSV hash,
+stage settings and case identities. It copies each completed evaluation's
+manifest and four stage JSON/NPZ pairs to the new run. It re-fits the radial
+gradient and re-computes the horizontal objective and its bootstrap variance on
+CPU. The new GP uses these observations. With 30 completed points, 42 new
+evaluations remain in the 72-point budget. The import prints the counts and
+writes completed indices and skipped directories to `imported_points.json`.
+Resume that run with the ordinary submission command after the preceding job
+exits. It is also possible to run just the import with
+`python import_async_constant_points.py` before submitting.
+
 Monitor the coordinator and individual workers with:
 
 ```bash
 squeue -u "$USER"
 tail -f slurm-<job_id>.out
-tail -f results_async_constant_substeps_2p17/optimization.log
-tail -f results_async_constant_substeps_2p17/worker_logs/*.log
+tail -f results_async_constant_substeps_2p17_signed_radial/optimization.log
+tail -f results_async_constant_substeps_2p17_signed_radial/worker_logs/*.log
 ```
 
 ## Outputs

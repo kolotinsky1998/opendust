@@ -148,6 +148,7 @@ class OptimizationConfig:
     combined_physical_vertical_objective: bool = False
     horizontal_objective_only: bool = False
     substep_orbit_forces: bool = False
+    project_normal_xy: bool = False
 
     @property
     def dust_radius_m(self) -> float:
@@ -218,6 +219,8 @@ VERTICAL_CONFIG_FIELDS = {
 
 def config_payload(config: OptimizationConfig) -> dict[str, Any]:
     value = asdict(config)
+    if not config.project_normal_xy:
+        value.pop("project_normal_xy")
     if not config.substep_orbit_forces:
         value.pop("substep_orbit_forces")
     if not config.horizontal_objective_only:

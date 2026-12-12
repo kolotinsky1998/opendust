@@ -82,11 +82,13 @@ class ExponentialFieldFit:
     optimizer_message: str
 
 
-def load_experimental_forces(path: Path) -> ExperimentalForces:
+def load_experimental_forces(path: Path, *, project_normal_xy: bool = False) -> ExperimentalForces:
     rows: list[dict[str, str]] = []
     with path.open(newline="", encoding="utf-8-sig") as stream:
         reader = csv.DictReader(stream)
         missing = set(REQUIRED_EXPERIMENT_COLUMNS) - set(reader.fieldnames or ())
+        if project_normal_xy:
+            missing.update({"F_normal_x_N", "F_normal_y_N"} - set(reader.fieldnames or ()))
         if missing:
             raise ValueError(
                 f"experimental force CSV is missing columns: {sorted(missing)}; "
@@ -113,7 +115,16 @@ def load_experimental_forces(path: Path) -> ExperimentalForces:
         values["F_normal_sigma_N"] <= 0.0
     ):
         raise ValueError("experimental 1-sigma uncertainties must be positive")
-    result = ExperimentalForces(
+    radius = np.linalg.norm(positions[:, :2], axis=1)
+    if np.any(radius <= 0.0):
+        raise ValueError("all experimental particles must have nonzero radius")
+    if project_normal_xy:
+        normal_xy = np.array([[float(row["F_normal_x_N"]), float(row["F_normal_y_N"])]
+                              for row in rows])
+        if not np.isfinite(normal_xy).all():
+            raise ValueError("experimental normal force components must be finite")
+        values["F_normal_N"] = np.einsum("ij,ij->i", normal_xy, positions[:, :2] / radius[:, None])
+    return ExperimentalForces(
         identifiers,
         positions,
         values["F_tangential_N"],
@@ -121,8 +132,6 @@ def load_experimental_forces(path: Path) -> ExperimentalForces:
         values["F_tangential_sigma_N"],
         values["F_normal_sigma_N"],
     )
-    _ = result.radial_directions
-    return result
 
 
 def project_xy_forces(
@@ -382,6 +391,7 @@ def evaluate_force_objective(
     vertical_force_history_N: np.ndarray | None = None,
     dust_weight_N: float | None = None,
     physical_vertical_objective: bool = False,
+    horizontal_objective_only: bool = False,
     bootstrap_replicates: int = 1000,
     seed: int = 0,
 ) -> ObjectiveResult:
@@ -398,14 +408,23 @@ def evaluate_force_objective(
         if dust_weight_N is None or not math.isfinite(dust_weight_N) or dust_weight_N <= 0:
             raise ValueError("positive dust_weight_N is required with vertical forces")
     block_length = choose_block_length(
-        tangential, normal, charge, *(() if vertical is None else (vertical,))
+        tangential, normal, charge, *(() if vertical is None or horizontal_objective_only else (vertical,))
     )
     rng = np.random.default_rng(seed)
     indices = moving_block_indices(len(force), block_length, bootstrap_replicates, rng)
     tangential_boot = np.mean(tangential[indices], axis=1)
     normal_boot = np.mean(normal[indices], axis=1)
     charge_boot = np.mean(charge[indices], axis=1)
-    vertical_boot = None if vertical is None else np.mean(vertical[indices], axis=1)
+    vertical_boot = None
+    if vertical is not None:
+        vertical_indices = indices
+        if horizontal_objective_only:
+            # Vertical diagnostics may have their own, longer correlation time.
+            vertical_indices = moving_block_indices(
+                len(force), choose_block_length(vertical), bootstrap_replicates,
+                np.random.default_rng(np.random.SeedSequence(seed).spawn(1)[0]),
+            )
+        vertical_boot = np.mean(vertical[vertical_indices], axis=1)
     tangential_mean = np.mean(tangential, axis=0)
     normal_mean = np.mean(normal, axis=0)
     charge_mean = np.mean(charge, axis=0)
@@ -483,13 +502,15 @@ def evaluate_force_objective(
         + experimental_standard * experiment.tangential_sigma_N
     )
     experimental_normal = (
-        experiment.normal_force_N + experimental_standard * experiment.normal_sigma_N
+        experiment.normal_force_N
+        + experimental_standard * np.copysign(experiment.normal_sigma_N, experiment.normal_force_N)
     )
     objectives = np.empty(bootstrap_replicates)
     horizontal_objectives = np.empty(bootstrap_replicates)
     physical_vertical_objectives = np.zeros(bootstrap_replicates)
     vertical_rms_bootstrap = np.zeros(bootstrap_replicates)
     vertical_maximum_bootstrap = np.zeros(bootstrap_replicates)
+    corrected_normal_boot = np.empty_like(normal_boot)
     gradients = np.empty(bootstrap_replicates)
     for index in range(bootstrap_replicates):
         replicate_gradient, replicate_normal_variance = fit_radial_gradient(
@@ -511,6 +532,7 @@ def evaluate_force_objective(
             normal_boot[index]
             + charge_boot[index] * replicate_gradient * experiment.radii_m
         )
+        corrected_normal_boot[index] = corrected
         jr = 0.5 * np.mean(
             (corrected - experimental_normal[index]) ** 2 / replicate_normal_variance
         )
@@ -548,6 +570,8 @@ def evaluate_force_objective(
         if vertical is None
         else 0.5 * float(np.mean((vertical_mean / (0.02 * float(dust_weight_N))) ** 2))
     )
+    if horizontal_objective_only:
+        objective, objective_variance = horizontal_component, horizontal_variance
     vertical_physical_variance = (
         1.0e-12
         if vertical is None
@@ -563,6 +587,7 @@ def evaluate_force_objective(
         if vertical is None
         else max(float(np.var(vertical_maximum_bootstrap, ddof=1)), 1.0e-12)
     )
+    corrected_sem = corrected_normal_boot.std(axis=0, ddof=1)
     rows = []
     for i, particle_id in enumerate(experiment.particle_ids):
         rows.append(
@@ -589,12 +614,12 @@ def evaluate_force_objective(
                     charge_mean[i] * gradient * experiment.radii_m[i]
                 ),
                 "corrected_normal_N": float(corrected_normal[i]),
-                "corrected_normal_sem_N": float(math.sqrt(corrected_variance[i])),
+                "corrected_normal_sem_N": float(corrected_sem[i]),
                 "corrected_normal_ci95_low_N": float(
-                    corrected_normal[i] - 1.96 * math.sqrt(corrected_variance[i])
+                    corrected_normal[i] - 1.96 * corrected_sem[i]
                 ),
                 "corrected_normal_ci95_high_N": float(
-                    corrected_normal[i] + 1.96 * math.sqrt(corrected_variance[i])
+                    corrected_normal[i] + 1.96 * corrected_sem[i]
                 ),
                 "mean_charge_C": float(charge_mean[i]),
                 "charge_sem_C": float(math.sqrt(charge_variance[i])),

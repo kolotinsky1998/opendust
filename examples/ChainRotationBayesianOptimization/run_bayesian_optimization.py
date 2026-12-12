@@ -89,7 +89,9 @@ def _atomic_write_csv(
 
 
 def _objective_for_stage(config, case, metadata, arrays):
-    experiment = load_experimental_forces(config.experimental_force_csv)
+    experiment = load_experimental_forces(
+        config.experimental_force_csv, project_normal_xy=config.project_normal_xy
+    )
     if not np.array_equal(arrays["particle_ids"], experiment.particle_ids):
         raise ValueError("simulation and experiment particle IDs do not match")
     burn_in = int(metadata["burn_in_step"])
@@ -97,7 +99,7 @@ def _objective_for_stage(config, case, metadata, arrays):
     charge_history = arrays["charge_history_C"][burn_in:]
     vertical_history = None
     dust_weight = None
-    if config.vertical_mode and not config.horizontal_objective_only:
+    if config.vertical_mode:
         dust_weight = config.dust_mass_kg * config.gravity_m_s2
         vertical_history = (
             arrays["nonexternal_force_history_N"][burn_in:, :, 2]
@@ -111,6 +113,7 @@ def _objective_for_stage(config, case, metadata, arrays):
         vertical_force_history_N=vertical_history,
         dust_weight_N=dust_weight,
         physical_vertical_objective=config.combined_physical_vertical_objective,
+        horizontal_objective_only=config.horizontal_objective_only,
         bootstrap_replicates=config.bootstrap_replicates,
         seed=case.seed + 7919,
     )
@@ -122,15 +125,20 @@ def analyze_evaluation(
     runtime_s: float,
     noisy_expected_improvement: float | None = None,
     improvement_probability: float | None = None,
+    *,
+    artifact_root: Path | None = None,
 ) -> dict[str, Any]:
-    directory = evaluation_directory(config, case)
+    # A staged import writes reports before publishing the final run directory.
+    files_config = replace(config, output_dir=artifact_root) if artifact_root else config
+    directory = evaluation_directory(files_config, case)
     objective_path = directory / "objective.json"
-    final_prefix = final_stage_prefix(config, case)
+    final_prefix = final_stage_prefix(files_config, case)
     metadata, arrays = read_stage(final_prefix)
     if objective_path.is_file():
         cached = json.loads(objective_path.read_text(encoding="utf-8"))
         if (
             cached.get("status") == "complete"
+            and cached.get("force_report_version") == 2
             and cached.get("final_stage_fingerprint") == metadata.get("fingerprint")
             and cached.get("optimization_fingerprint")
             == optimization_fingerprint(config)
@@ -176,7 +184,7 @@ def analyze_evaluation(
     final_iteration = int(manifest.get("final_iteration", config.inner_iterations))
     if config.vertical_mode and not field_converged and final_iteration > 1:
         previous_metadata, previous_arrays = read_stage(
-            artifact_prefix(config, case, final_iteration - 1)
+            artifact_prefix(files_config, case, final_iteration - 1)
         )
         previous_result = _objective_for_stage(
             config, case, previous_metadata, previous_arrays
@@ -216,6 +224,7 @@ def analyze_evaluation(
     )
     value = {
         "status": "complete",
+        "force_report_version": 2,
         "optimization_fingerprint": optimization_fingerprint(config),
         "evaluation_index": case.index,
         "case_name": case.name,
@@ -518,7 +527,9 @@ def _remaining_time_allows(
 def run(config) -> dict[str, Any]:
     started = time.monotonic()
     config.output_dir.mkdir(parents=True, exist_ok=True)
-    experiment = load_experimental_forces(config.experimental_force_csv)
+    experiment = load_experimental_forces(
+        config.experimental_force_csv, project_normal_xy=config.project_normal_xy
+    )
     state_path = config.output_dir / "optimizer_state.json"
     previous_state = {}
     if state_path.is_file():

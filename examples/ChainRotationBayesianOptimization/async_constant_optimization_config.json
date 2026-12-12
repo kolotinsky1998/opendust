@@ -1,5 +1,5 @@
 {
-  "output_dir": "results_async_constant_substeps_2p17",
+  "output_dir": "results_async_constant_substeps_2p17_signed_radial",
   "experimental_force_csv": "experiment2_marker13_mean_rotation_frame_updated.csv",
   "temperature_bounds_eV": [3.0, 6.0],
   "density_bounds_m3": [2.5e13, 2.0e15],
@@ -38,6 +38,7 @@
   "final_validation_count": 3,
   "particle_count": 131072,
   "substep_orbit_forces": true,
+  "project_normal_xy": true,
   "bootstrap_replicates": 1000,
   "acquisition_candidates": 4096,
   "acquisition_fantasies": 512,

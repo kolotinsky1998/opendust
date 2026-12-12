@@ -125,6 +125,11 @@ def test_async_constant_configuration_is_two_dimensional_and_fixed_sticking():
     assert value.field_model == "constant"
     assert value.inner_iterations == value.minimum_inner_iterations == 4
     assert value.particle_count == 2**17
+    assert value.project_normal_xy
+    experiment = bo.load_experimental_forces(value.experimental_force_csv, project_normal_xy=True)
+    np.testing.assert_allclose(experiment.normal_force_N * 1e15,
+                               [-3.721, -16.636, -35.565, -40.133, -43.569, -40.804, -35.910, -25.581],
+                               atol=0.001)
     assert value.substep_orbit_forces
     assert value.density_bounds_m3 == (2.5e13, 2.0e15)
     assert value.horizontal_objective_only
@@ -799,3 +804,27 @@ def test_local_exponential_postprocessing_declares_complete_report_set():
     ):
         assert stem in text
     assert 'for extension in ("png", "pdf")' in text
+
+
+def test_horizontal_fit_reports_measured_vertical_force_and_refitted_radial_error():
+    # With one grain and fixed charge, a free gradient fits the observed radius
+    # component exactly. Across replicates its corrected force follows the target.
+    experiment = bo.ExperimentalForces(
+        np.array([1]), np.array([[1.e-4, 0., 0.]]),
+        np.array([1.e-14]), np.array([-2.e-14]), np.array([1.e-15]), np.array([2.e-15]),
+    )
+    rng = np.random.default_rng(362)
+    force = rng.normal(0., 2.e-13, (128, 1, 3))
+    charge = np.full((128, 1), -1.e-15)
+    vertical = force[:, :, 2] + 1.e-12
+    kwargs = dict(bootstrap_replicates=512, seed=45)
+    reference = bo.evaluate_force_objective(force, charge, experiment, **kwargs)
+    checked = bo.evaluate_force_objective(
+        force, charge, experiment, vertical_force_history_N=vertical, dust_weight_N=1.e-12,
+        horizontal_objective_only=True, **kwargs,
+    )
+    assert checked.value == reference.horizontal_component
+    assert checked.horizontal_variance == reference.horizontal_variance
+    row = checked.force_rows[0]
+    np.testing.assert_allclose(row["mean_vertical_force_N"], vertical.mean(), atol=0.)
+    np.testing.assert_allclose(row["corrected_normal_sem_N"], 2.e-15, rtol=.12, atol=0.)
