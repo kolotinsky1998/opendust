@@ -385,13 +385,15 @@ def run_coordinator(args: argparse.Namespace) -> dict[str, Any]:
         "async_optimizer_started",
         workers=3,
         maximum_evaluations=config.max_evaluations,
-        sobol_initial_points=config.sobol_initial_points,
+        sobol_initial_points=len(design),
         dimensions=["electron_temperature_eV", "log10_reference_density_m3"],
+        temperature_bounds_eV=config.temperature_bounds_eV,
+        density_bounds_m3=config.density_bounds_m3,
         electron_sticking_probability=1.0,
         particle_count=config.particle_count,
         inner_iterations=config.inner_iterations,
         field_model=config.field_model,
-        objective="horizontal_only",
+        objective="normalized_profile_debiased" if config.normalized_profile_objective else "horizontal_only",
     )
     started = time.monotonic()
     active: dict[int, tuple[dict[str, Any], subprocess.Popen, Any]] = {}

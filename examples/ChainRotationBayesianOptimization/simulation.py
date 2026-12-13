@@ -149,6 +149,7 @@ class OptimizationConfig:
     horizontal_objective_only: bool = False
     substep_orbit_forces: bool = False
     project_normal_xy: bool = False
+    normalized_profile_objective: bool = False
 
     @property
     def dust_radius_m(self) -> float:
@@ -219,6 +220,8 @@ VERTICAL_CONFIG_FIELDS = {
 
 def config_payload(config: OptimizationConfig) -> dict[str, Any]:
     value = asdict(config)
+    if not config.normalized_profile_objective:
+        value.pop("normalized_profile_objective")
     if not config.project_normal_xy:
         value.pop("project_normal_xy")
     if not config.substep_orbit_forces:
@@ -278,6 +281,10 @@ def load_config(path: Path) -> OptimizationConfig:
     if "initial_design" in raw:
         raw["initial_design"] = tuple(tuple(map(float, row)) for row in raw["initial_design"])
     config = OptimizationConfig(**raw)
+    if config.normalized_profile_objective and not (
+        config.horizontal_objective_only and config.project_normal_xy
+    ):
+        raise ValueError("normalized profiles require horizontal scoring and signed radial forces")
     if config.vertical_mode:
         if not 1 <= config.minimum_inner_iterations <= config.inner_iterations:
             raise ValueError("vertical workflow requires min stages <= max stages")

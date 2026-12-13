@@ -63,11 +63,12 @@ def main() -> None:
         alpha=0.8,
     )
     axes[0].plot(index, np.minimum.accumulate(objective), "k-", label="best horizontal J")
-    axes[0].set(xlabel="completed evaluation", ylabel=r"$J_{xy}$", yscale="log")
+    score_scale = "linear" if raw.get("normalized_profile_objective") else "log"
+    axes[0].set(xlabel="evaluation index", ylabel=r"$J_{xy}$", yscale=score_scale)
     axes[0].legend()
     axes[1].plot(index, [number(item, "tangential_component") for item in values], "o-", ms=3, label=r"$J_\varphi$")
     axes[1].plot(index, [number(item, "normal_component") for item in values], "o-", ms=3, label=r"$J_r$")
-    axes[1].set(xlabel="completed evaluation", ylabel="horizontal component", yscale="log")
+    axes[1].set(xlabel="evaluation index", ylabel="horizontal component", yscale=score_scale)
     axes[1].legend()
     scatter = axes[2].scatter(
         [number(item, "electron_temperature_eV") for item in values],

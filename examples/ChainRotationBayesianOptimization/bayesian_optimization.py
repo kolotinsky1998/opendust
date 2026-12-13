@@ -72,6 +72,7 @@ class ObjectiveResult:
     vertical_physical_variance: float
     vertical_rms_variance: float
     vertical_maximum_variance: float
+    raw_horizontal_component: float | None = None
 
 
 @dataclass(frozen=True)
@@ -383,6 +384,28 @@ def fit_required_field_exponential(
     )
 
 
+def normalized_profile_scores(
+    tangential: np.ndarray,
+    normal: np.ndarray,
+    charge: np.ndarray,
+    experiment: ExperimentalForces,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Fit one G per sample and normalize each residual by its target profile."""
+    phi_target = experiment.tangential_force_N
+    radial_target = experiment.normal_force_N
+    phi_norm_sq = phi_target @ phi_target
+    radial_norm_sq = radial_target @ radial_target
+    design = charge * experiment.radii_m
+    denominator = np.sum(design**2, axis=1)
+    if phi_norm_sq <= 0 or radial_norm_sq <= 0 or np.any(denominator <= 0):
+        raise ValueError("normalized profiles require nonzero force norms and Q*r")
+    gradients = np.sum(design * (radial_target - normal), axis=1) / denominator
+    fitted = normal + gradients[:, None] * design
+    phi = np.sum((tangential - phi_target) ** 2, axis=1) / phi_norm_sq
+    radial = np.sum((fitted - radial_target) ** 2, axis=1) / radial_norm_sq
+    return phi, radial, fitted, gradients
+
+
 def evaluate_force_objective(
     force_history_N: np.ndarray,
     charge_history_C: np.ndarray,
@@ -392,6 +415,7 @@ def evaluate_force_objective(
     dust_weight_N: float | None = None,
     physical_vertical_objective: bool = False,
     horizontal_objective_only: bool = False,
+    normalized_profile_objective: bool = False,
     bootstrap_replicates: int = 1000,
     seed: int = 0,
 ) -> ObjectiveResult:
@@ -461,87 +485,110 @@ def evaluate_force_objective(
         vertical_contains_zero = bool(
             np.all(np.abs(vertical_mean) <= 1.96 * np.sqrt(vertical_variance))
         )
-    force_charge_covariance = np.asarray(
-        [
-            np.cov(normal_boot[:, i], charge_boot[:, i], ddof=1)[0, 1]
-            for i in range(charge.shape[1])
-        ]
-    )
-    gradient, corrected_variance = fit_radial_gradient(
-        normal_mean,
-        charge_mean,
-        experiment.radii_m,
-        experiment.normal_force_N,
-        experiment.normal_sigma_N**2,
-        normal_variance,
-        charge_variance,
-        force_charge_covariance,
-    )
-    tangential_denominator = np.maximum(
-        tangential_variance + experiment.tangential_sigma_N**2,
-        np.finfo(float).tiny,
-    )
-    corrected_normal = normal_mean + charge_mean * gradient * experiment.radii_m
-    tangential_component = 0.5 * float(
-        np.mean(
-            (tangential_mean - experiment.tangential_force_N) ** 2
-            / tangential_denominator
-        )
-    )
-    normal_component = 0.5 * float(
-        np.mean(
-            (corrected_normal - experiment.normal_force_N) ** 2 / corrected_variance
-        )
-    )
-
-    # A shared radial perturbation correlates the two experimental force
-    # components for each particle, exactly as in the trajectory analysis.
-    experimental_standard = rng.normal(size=(bootstrap_replicates, charge.shape[1]))
-    experimental_tangential = (
-        experiment.tangential_force_N
-        + experimental_standard * experiment.tangential_sigma_N
-    )
-    experimental_normal = (
-        experiment.normal_force_N
-        + experimental_standard * np.copysign(experiment.normal_sigma_N, experiment.normal_force_N)
-    )
     objectives = np.empty(bootstrap_replicates)
     horizontal_objectives = np.empty(bootstrap_replicates)
     physical_vertical_objectives = np.zeros(bootstrap_replicates)
     vertical_rms_bootstrap = np.zeros(bootstrap_replicates)
     vertical_maximum_bootstrap = np.zeros(bootstrap_replicates)
-    corrected_normal_boot = np.empty_like(normal_boot)
-    gradients = np.empty(bootstrap_replicates)
-    for index in range(bootstrap_replicates):
-        replicate_gradient, replicate_normal_variance = fit_radial_gradient(
-            normal_boot[index],
-            charge_boot[index],
+    raw_horizontal_component = None
+    if normalized_profile_objective:
+        # Row zero is the measured mean. All other rows are joint block
+        # resamples of ion forces and charges, with the experiment held fixed.
+        phi, radial, fitted, gradients = normalized_profile_scores(
+            np.vstack((tangential_mean, tangential_boot)),
+            np.vstack((normal_mean, normal_boot)),
+            np.vstack((charge_mean, charge_boot)),
+            experiment,
+        )
+        gradient = float(gradients[0])
+        gradients = gradients[1:]
+        corrected_normal = fitted[0]
+        corrected_normal_boot = fitted[1:]
+        raw_horizontal_component = float((phi[0] + radial[0]) / 2)
+        # Subtract the estimated bias of each fitted score, keeping negative
+        # estimates. The constant shift leaves bootstrap variance unchanged.
+        tangential_component = float(2 * phi[0] - phi[1:].mean())
+        normal_component = float(2 * radial[0] - radial[1:].mean())
+        horizontal_objectives = (phi[1:] + radial[1:]) / 2
+    else:
+        force_charge_covariance = np.asarray(
+            [
+                np.cov(normal_boot[:, i], charge_boot[:, i], ddof=1)[0, 1]
+                for i in range(charge.shape[1])
+            ]
+        )
+        gradient, corrected_variance = fit_radial_gradient(
+            normal_mean,
+            charge_mean,
             experiment.radii_m,
-            experimental_normal[index],
+            experiment.normal_force_N,
             experiment.normal_sigma_N**2,
             normal_variance,
             charge_variance,
             force_charge_covariance,
         )
-        gradients[index] = replicate_gradient
-        jt = 0.5 * np.mean(
-            (tangential_boot[index] - experimental_tangential[index]) ** 2
-            / tangential_denominator
+        tangential_denominator = np.maximum(
+            tangential_variance + experiment.tangential_sigma_N**2,
+            np.finfo(float).tiny,
         )
-        corrected = (
-            normal_boot[index]
-            + charge_boot[index] * replicate_gradient * experiment.radii_m
+        corrected_normal = normal_mean + charge_mean * gradient * experiment.radii_m
+        tangential_component = 0.5 * float(
+            np.mean(
+                (tangential_mean - experiment.tangential_force_N) ** 2
+                / tangential_denominator
+            )
         )
-        corrected_normal_boot[index] = corrected
-        jr = 0.5 * np.mean(
-            (corrected - experimental_normal[index]) ** 2 / replicate_normal_variance
+        normal_component = 0.5 * float(
+            np.mean(
+                (corrected_normal - experiment.normal_force_N) ** 2 / corrected_variance
+            )
         )
+
+        # A shared radial perturbation correlates the two experimental force
+        # components for each particle, exactly as in the trajectory analysis.
+        experimental_standard = rng.normal(size=(bootstrap_replicates, charge.shape[1]))
+        experimental_tangential = (
+            experiment.tangential_force_N
+            + experimental_standard * experiment.tangential_sigma_N
+        )
+        experimental_normal = (
+            experiment.normal_force_N
+            + experimental_standard * np.copysign(experiment.normal_sigma_N, experiment.normal_force_N)
+        )
+        corrected_normal_boot = np.empty_like(normal_boot)
+        gradients = np.empty(bootstrap_replicates)
+        for index in range(bootstrap_replicates):
+            replicate_gradient, replicate_normal_variance = fit_radial_gradient(
+                normal_boot[index],
+                charge_boot[index],
+                experiment.radii_m,
+                experimental_normal[index],
+                experiment.normal_sigma_N**2,
+                normal_variance,
+                charge_variance,
+                force_charge_covariance,
+            )
+            gradients[index] = replicate_gradient
+            jt = 0.5 * np.mean(
+                (tangential_boot[index] - experimental_tangential[index]) ** 2
+                / tangential_denominator
+            )
+            corrected = (
+                normal_boot[index]
+                + charge_boot[index] * replicate_gradient * experiment.radii_m
+            )
+            corrected_normal_boot[index] = corrected
+            jr = 0.5 * np.mean(
+                (corrected - experimental_normal[index]) ** 2 / replicate_normal_variance
+            )
+            horizontal_objectives[index] = 0.5 * (jt + jr)
+
+    for index in range(bootstrap_replicates):
         statistical_jz = (
             0.0
             if vertical_boot is None
             else 0.5 * np.mean(vertical_boot[index] ** 2 / vertical_variance)
         )
-        horizontal_objectives[index] = 0.5 * (jt + jr)
         if vertical_boot is not None:
             normalized = vertical_boot[index] / float(dust_weight_N)
             physical_vertical_objectives[index] = 0.5 * np.mean((normalized / 0.02) ** 2)
@@ -552,7 +599,7 @@ def evaluate_force_objective(
             if physical_vertical_objective
             else statistical_jz
         )
-        objectives[index] = (jt + jr + selected_jz) / (
+        objectives[index] = (2 * horizontal_objectives[index] + selected_jz) / (
             3.0 if vertical is not None else 1.0
         )
     objective = (
@@ -662,6 +709,7 @@ def evaluate_force_objective(
         vertical_physical_variance,
         vertical_rms_variance,
         vertical_maximum_variance,
+        raw_horizontal_component,
     )
 
 

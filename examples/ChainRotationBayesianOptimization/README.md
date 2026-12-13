@@ -300,6 +300,41 @@ tail -f results_async_constant_substeps_2p17_signed_radial/optimization.log
 tail -f results_async_constant_substeps_2p17_signed_radial/worker_logs/*.log
 ```
 
+### Continue with normalized force profiles
+
+After the signed-radial job finishes, run the following from this example
+directory in the cluster environment:
+
+```bash
+export OPENDUST_PYTHON="$(command -v python)"
+./submit_async_constant_optimization.sh --profile
+```
+
+The job snapshots completed evaluations from
+`results_async_constant_substeps_2p17_signed_radial/` when Slurm starts it.
+For another source, append its absolute path after `--profile`. Use the same
+command to resume after the job exits. The first import writes its source,
+indices and skipped directories to
+`results_async_profile_2p17_T2_n1e13/imported_points.json`. Resuming uses that
+snapshot and the new run's checkpoints.
+
+`async_profile_optimization_config.json` sets a total budget of 144 completed
+points including imports. With 72 imported points, the GP chooses 72 more
+over 2–6 eV and 1e13–2e15 m^-3 (log density). Two or more imported observations
+initialize the GP directly. The physical model still uses four constant-field
+stages, 131072 superions and substep forces.
+
+Each component score is the squared norm of the eight force residuals divided
+by the squared norm of that experimental profile. Fit one gradient G by least
+squares to the signed radial targets using the corrected force F_r + Q G r.
+Average the two component scores with equal weight. The same calculation runs
+on 1000 joint moving-block resamples of force and charge, fitting G each time
+and holding the experiment fixed. The GP receives the signed estimate
+`objective = raw_horizontal_component - bootstrap_bias`, where
+`bootstrap_bias = mean(resampled score) - raw_horizontal_component`, and the
+sample variance of the resampled scores. The CSV and per-point JSON contain
+these values. Negative estimates near zero are retained.
+
 ## Outputs
 
 `results/evaluations/` holds per-point six-stage NPZ/JSON artifacts and force

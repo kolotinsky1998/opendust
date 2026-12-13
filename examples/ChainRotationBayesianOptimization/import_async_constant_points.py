@@ -49,6 +49,9 @@ def comparable_settings(settings):
         "output_dir",
         "experimental_force_csv",
         "project_normal_xy",
+        "normalized_profile_objective",
+        "temperature_bounds_eV",
+        "density_bounds_m3",
         "bootstrap_replicates",
         "acquisition_candidates",
         "acquisition_fantasies",
@@ -145,7 +148,23 @@ def import_points(source, config_path, smoke=False):
         raise ValueError(f"{source}: no evaluations/evaluation_* directories found")
     raw = raw_config(config_path)
     raw["sobol_initial_points"] = config.sobol_initial_points
-    design = sobol_initial_design(raw)
+    completed = []
+    skipped = []
+    for directory in directories:
+        path = directory / "evaluation_manifest.json"
+        manifest = read_json(path) if path.is_file() else {}
+        if manifest.get("status") == "complete":
+            completed.append((directory, manifest))
+        else:
+            skipped.append(directory.name)
+    if not completed or len(completed) > config.max_evaluations:
+        raise ValueError(
+            f"found {len(completed)} completed evaluations for a budget of {config.max_evaluations}"
+        )
+    # The expanded box would produce an entirely new Sobol design. Seed the
+    # GP directly when the imported observations suffice to fit it.
+    warm_gp = config.normalized_profile_objective and len(completed) >= 2
+    design = [] if warm_gp else sobol_initial_design(raw)
     expected = comparable_settings(
         json.loads(json.dumps(config_payload(config), default=str))
     )
@@ -156,23 +175,23 @@ def import_points(source, config_path, smoke=False):
     ) as tmp:
         staging = Path(tmp) / "run"
         staged_config = replace(config, output_dir=staging)
-        points, records, skipped = [], [], []
+        points, records = [], []
         indices, used_design = set(), set()
         next_gp = len(design)
-        for directory in directories:
-            path = directory / "evaluation_manifest.json"
-            if (
-                not path.is_file()
-                or (manifest := read_json(path)).get("status") != "complete"
-            ):
-                skipped.append(directory.name)
-                continue
+        for directory, manifest in completed:
             item = manifest["case"]
             index = int(item["index"])
             temperature, density = (
                 item["electron_temperature_eV"],
                 item["reference_density_m3"],
             )
+            for value, (lower, upper) in (
+                (temperature, config.temperature_bounds_eV),
+                (density, config.density_bounds_m3),
+            ):
+                # log10/exp round-trips can move boundary points by a few ulps.
+                if not lower * (1 - 1e-12) <= value <= upper * (1 + 1e-12):
+                    raise ValueError(f"{directory}: point outside destination bounds")
             case = evaluation_case(config, index, temperature, density, 1.0)
             if index in indices:
                 raise ValueError(f"{directory}: duplicate evaluation index {index}")
@@ -219,10 +238,6 @@ def import_points(source, config_path, smoke=False):
                 )
             )
             print(f"Re-scored {case.name}: J_xy={record['objective']:.7g}", flush=True)
-        if not records or len(records) > config.max_evaluations:
-            raise ValueError(
-                f"found {len(records)} completed evaluations for a budget of {config.max_evaluations}"
-            )
         next_index = max(indices) + 1
         for ordinal in range(len(design)):
             if ordinal not in used_design and len(points) < config.max_evaluations:

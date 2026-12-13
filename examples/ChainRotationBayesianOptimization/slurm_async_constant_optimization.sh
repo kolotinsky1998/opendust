@@ -20,6 +20,13 @@ export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export NUMEXPR_NUM_THREADS=1
 
+if [[ "${1:-}" == "--profile" ]]; then
+  CONFIG="$EXAMPLE_DIR/async_profile_optimization_config.json"
+  echo "Re-scoring completed points from $2"
+  JAX_PLATFORMS=cpu "$PYTHON_EXECUTABLE" -u "$EXAMPLE_DIR/import_async_constant_points.py" \
+    --config "$CONFIG" --source "$2"
+fi
+
 echo "Starting asynchronous constant-field optimization on $(hostname)"
 "$PYTHON_EXECUTABLE" -c 'import jax; devices=jax.devices(); print("JAX devices:", devices, flush=True); assert jax.default_backend()=="gpu"; assert len(devices)>=3, f"need three GPUs, found {len(devices)}"; from opendust_jax import cuda_pair_forces_available; assert cuda_pair_forces_available()'
 "$PYTHON_EXECUTABLE" -u "$EXAMPLE_DIR/run_async_constant_optimization.py" --config "$CONFIG"

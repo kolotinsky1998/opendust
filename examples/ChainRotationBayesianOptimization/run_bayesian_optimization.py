@@ -114,6 +114,7 @@ def _objective_for_stage(config, case, metadata, arrays):
         dust_weight_N=dust_weight,
         physical_vertical_objective=config.combined_physical_vertical_objective,
         horizontal_objective_only=config.horizontal_objective_only,
+        normalized_profile_objective=config.normalized_profile_objective,
         bootstrap_replicates=config.bootstrap_replicates,
         seed=case.seed + 7919,
     )
@@ -290,6 +291,12 @@ def analyze_evaluation(
             config.field_model != "exponential" or tail_safety_margin >= 0.0
         ),
     }
+    if config.normalized_profile_objective:
+        value.update(
+            objective_kind="normalized_profile_debiased",
+            raw_horizontal_component=result.raw_horizontal_component,
+            bootstrap_bias=result.raw_horizontal_component - result.horizontal_component,
+        )
     field_metadata = metadata.get("field", {})
     if "E_infinity_V_m" in field_metadata:
         field_at_active_end = float(
@@ -428,6 +435,8 @@ def write_evaluations_csv(config, records: list[dict[str, Any]]) -> None:
         "field_growth_below_tail_V_m",
         "feasibility_probability",
     ]
+    if config.normalized_profile_objective:
+        columns.extend(["objective_kind", "raw_horizontal_component", "bootstrap_bias"])
     _atomic_write_csv(
         config.output_dir / "evaluations.csv",
         columns,

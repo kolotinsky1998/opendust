@@ -152,6 +152,37 @@ def test_async_constant_configuration_is_two_dimensional_and_fixed_sticking():
     assert case.electron_sticking_probability == 1.0
 
 
+def test_profile_objective_refits_gradient_and_retains_negative_bias_correction():
+    preset = simulation.load_config(EXAMPLE_DIR / "async_profile_optimization_config.json")
+    assert preset.normalized_profile_objective and preset.project_normal_xy
+    assert preset.temperature_bounds_eV == (2.0, 6.0)
+    assert preset.density_bounds_m3 == (1e13, 2e15)
+    experiment = bo.load_experimental_forces(preset.experimental_force_csv, project_normal_xy=True)
+    rng = np.random.default_rng(418)
+    charge = rng.normal(-1e-15, 4e-17, size=(160, 8))
+    gradient = 4e5
+    radial = experiment.normal_force_N - charge * gradient * experiment.radii_m
+    noise = rng.normal(0, 2e-15, size=charge.shape)
+    phi = experiment.tangential_force_N + noise - noise.mean(axis=0)
+    force = np.zeros((160, 8, 3))
+    force[:, :, :2] = (
+        radial[:, :, None] * experiment.radial_directions
+        + phi[:, :, None] * experiment.tangential_directions
+    )
+    result = bo.evaluate_force_objective(
+        force, charge, experiment, horizontal_objective_only=True,
+        normalized_profile_objective=True, bootstrap_replicates=64, seed=17,
+    )
+    indices = bo.moving_block_indices(160, result.block_length, 64, np.random.default_rng(17))
+    residuals = phi[indices].mean(axis=1) - experiment.tangential_force_N
+    scores = 0.5 * np.sum(residuals**2, axis=1) / np.sum(experiment.tangential_force_N**2)
+    assert result.radial_gradient_V_m2 == pytest.approx(gradient)
+    assert result.raw_horizontal_component == pytest.approx(0, abs=1e-24)
+    assert result.normal_component == pytest.approx(0, abs=1e-24)
+    assert result.value == pytest.approx(-scores.mean())
+    assert result.variance == pytest.approx(scores.var(ddof=1))
+
+
 def test_constant_field_update_zeros_chain_mean_vertical_force():
     value = simulation.load_config(
         EXAMPLE_DIR / "async_constant_optimization_config.json"
