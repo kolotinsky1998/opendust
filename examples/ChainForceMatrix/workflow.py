@@ -147,7 +147,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("step", choices=["prepare", "shift", "analyze"])
     parser.add_argument("--index", type=int, choices=range(1, 17))
-    parser.add_argument("--output", type=Path, default=HERE / "results")
+    parser.add_argument("--output", type=Path, default=HERE / "results_2p19")
     args = parser.parse_args()
     params, cfg, case = settings(args.output.resolve())
     r = configurations()

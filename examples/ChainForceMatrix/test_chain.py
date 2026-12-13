@@ -114,6 +114,14 @@ echo "$(wc -l < "$OPENDUST_OUTPUT/calls" | tr -d ' ');test"
         self.assertIn("--dependency=afterok:1", calls[1])
         self.assertIn("--dependency=afterok:2", calls[2])
 
+        script = self.out / "submit_slurm.sh"
+        script.write_bytes((w.HERE / script.name).read_bytes())
+        env.pop("OPENDUST_OUTPUT")
+        subprocess.run(["bash", str(script)], check=True, env=env)
+        default_calls = (self.out / "results_2p19" / "calls").read_text().splitlines()
+        self.assertEqual(len(default_calls), 3)
+        self.assertFalse((self.out / "results").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,7 @@ bash submit_slurm.sh
 
 ```bash
 SLURM_ACCOUNT=my_project SLURM_PARTITION=my_partition \
-OPENDUST_OUTPUT="$PWD/results/run2" OPENDUST_PYTHON="$(command -v python3)" bash submit_slurm.sh
+OPENDUST_OUTPUT="$PWD/results_2p19/run2" OPENDUST_PYTHON="$(command -v python3)" bash submit_slurm.sh
 ```
 
 Путь с кодом, окружением и результатами должен быть доступен на всех узлах. Не меняйте
@@ -32,7 +32,7 @@ OPENDUST_OUTPUT="$PWD/results/run2" OPENDUST_PYTHON="$(command -v python3)" bash
 пропускает совместимые завершённые этапы по отпечаткам входных параметров.
 При смене модели или кода используйте отдельный каталог, чтобы не смешать результаты.
 Для повторного анализа готовых данных из папки примера выполните
-`JAX_PLATFORMS=cpu JAX_ENABLE_X64=1 python3 workflow.py analyze --output results`.
+`JAX_PLATFORMS=cpu JAX_ENABLE_X64=1 python3 workflow.py analyze`.
 
 ## Физическая модель
 
@@ -71,7 +71,7 @@ OPENDUST_OUTPUT="$PWD/results/run2" OPENDUST_PYTHON="$(command -v python3)" bash
 
 ## Результаты
 
-По умолчанию файлы пишутся в `results/`. Формулы приведены в
+По умолчанию файлы пишутся в `results_2p19/`. Формулы приведены в
 [force_matrix.pdf](force_matrix.pdf) и [force_matrix.tex](force_matrix.tex).
 
 | Файл | Содержимое |

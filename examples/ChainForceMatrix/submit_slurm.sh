@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export OPENDUST_EXAMPLE_DIR="$PWD"
 export OPENDUST_PYTHON="${OPENDUST_PYTHON:-$(command -v python3)}"
-export OPENDUST_OUTPUT="${OPENDUST_OUTPUT:-$PWD/results}"
+export OPENDUST_OUTPUT="${OPENDUST_OUTPUT:-$PWD/results_2p19}"
 mkdir -p "$OPENDUST_OUTPUT"
 OPENDUST_OUTPUT="$(cd "$OPENDUST_OUTPUT" && pwd)"
 common=(--parsable --chdir="$PWD" --export=ALL --account="${SLURM_ACCOUNT:-proj_1827}"

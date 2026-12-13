@@ -67,5 +67,5 @@ def inspect(folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path, nargs="?", default=Path("results"))
+    parser.add_argument("folder", type=Path, nargs="?", default=Path(__file__).resolve().parent / "results_2p19")
     inspect(parser.parse_args().folder)
