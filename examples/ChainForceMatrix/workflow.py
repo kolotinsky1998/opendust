@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
+from scipy.optimize import lsq_linear
 
 HERE = Path(__file__).resolve().parent
 BO = HERE.parent / "ChainRotationBayesianOptimization"
@@ -63,15 +64,34 @@ def geometry(cfg, case, r, index):
         radius, lo, hi, top + span / 2)
 
 
-def fit_trap(z, q, force_z, cfg, frequency):
+def fit_trap(z, q, force_z, cfg, frequency, *, z_bounds):
     if not np.all(q < 0):
         raise ValueError("Radial confinement requires negative mean charges")
     weight = cfg.dust_mass_kg * cfg.gravity_m_s2
-    # Fit force residuals in SI, conditioning the Vandermonde matrix with mm.
-    design = np.polynomial.polynomial.polyvander(z * 1e3, 2)
-    coeff = np.linalg.lstsq(q[:, None] * design, -force_z - weight, rcond=None)[0]
+    # Parameterize by E(lo) and the two endpoint slopes times the span.
+    # E' is linear, so bounding both endpoints also bounds the whole interval.
+    lo, hi = z_bounds
+    span = hi - lo
+    if not (lo <= z.min() < z.max() <= hi):
+        raise ValueError("Field bounds must cover the reference chain")
+    t = (z - lo) / span
+    design = np.column_stack((np.ones_like(t), t - t**2/2, t**2/2))
+    min_gradient = 1.0  # V/m², small positive margin against a zero slope
+    lower = [-np.inf, min_gradient * span, min_gradient * span]
+    fit = lsq_linear((q / weight)[:, None] * design, -(force_z + weight) / weight,
+                     bounds=(lower, np.inf), method="bvls")
+    if not fit.success:
+        raise RuntimeError(f"Monotone field fit failed: {fit.message}")
+    value, left, right = fit.x
+    e2 = (right - left) / (2 * span**2)
+    e1 = left / span - 2 * e2 * lo
+    e0 = value - lo * (e1 + lo * e2)
+    slopes = e1 + 2 * e2 * np.asarray(z_bounds)
+    if not np.all(slopes > 0):
+        raise ValueError("Non-increasing dust field")
     kappa = -cfg.dust_mass_kg * (2 * np.pi * frequency / np.sqrt(-q).mean())**2
-    return dict(E0_V_m=coeff[0], E1_V_m2=coeff[1]*1e3, E2_V_m3=coeff[2]*1e6,
+    return dict(E0_V_m=e0, E1_V_m2=e1, E2_V_m3=e2,
+                z_bounds_m=list(z_bounds), endpoint_gradients_V_m2=slopes.tolist(),
                 kappa_V_m2=kappa, z_star_m=0.0)
 
 
@@ -94,7 +114,8 @@ def prepare(params, cfg, case, r):
     meta, data = sim.read_stage(prefix(cfg, 0))
     p = data["nonexternal_force_history_N"][meta["burn_in_step"]:]
     trap = fit_trap(r[0, :, 2], data["mean_charge_C"], p.mean(0)[:, 2],
-                    cfg, params["radial_frequency_Hz"])
+                    cfg, params["radial_frequency_Hz"],
+                    z_bounds=(r[:, :, 2].min(), r[:, :, 2].max()))
     sim.atomic_write_json(cfg.output_dir / "fields.json", dict(
         parameters=params, reference=meta["fingerprint"], plasma_V_m=meta["field"]["E0_V_m"],
         mach=meta["mach"], trap=trap, dust_mass_kg=cfg.dust_mass_kg,

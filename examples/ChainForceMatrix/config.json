@@ -9,6 +9,6 @@
   "gamma_s": 24.0305,
   "radial_frequency_Hz": 8.0,
   "preliminary_ions": 131072,
-  "production_ions": 262144,
+  "production_ions": 524288,
   "spectra": {"dt_s": 0.005, "samples": 2000, "segment": 500, "seed": 712081}
 }

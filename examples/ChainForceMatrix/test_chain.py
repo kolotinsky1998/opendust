@@ -21,6 +21,7 @@ class TestChain(unittest.TestCase):
         self.r = w.configurations()
         self.m = self.cfg.dust_mass_kg
         self.h = np.ptp(self.r[0, :, 2]) / 21
+        self.bounds = (self.r[:, :, 2].min(), self.r[:, :, 2].max())
 
     def test_geometry(self):
         geo = [w.geometry(self.cfg, self.case, self.r, i) for i in range(17)]
@@ -33,10 +34,22 @@ class TestChain(unittest.TestCase):
         q = -np.linspace(1, 2, 8)*1e-15
         z = self.r[0, :, 2]
         force = -self.m*self.cfg.gravity_m_s2 - q*(750 + 2e5*z - 5e7*z**2)
-        trap = w.fit_trap(z, q, force, self.cfg, 8.)
+        trap = w.fit_trap(z, q, force, self.cfg, 8., z_bounds=self.bounds)
         e = rec.field(self.r[0], trap)
         np.testing.assert_allclose(force + q*e[:, 2], -self.m*self.cfg.gravity_m_s2)
         self.assertAlmostEqual(np.sqrt(q*trap["kappa_V_m2"]/self.m).mean()/(2*np.pi), 8.)
+
+    def test_monotone_trap_including_displacements(self):
+        z = self.r[0, :, 2]
+        q = -np.linspace(1, 2, 8)*1e-15
+        for curvature in (-1e8, 1e8):
+            force = -self.m*self.cfg.gravity_m_s2 - q*(1000 + 1e5*z + curvature*z**2)
+            trap = w.fit_trap(z, q, force, self.cfg, 8., z_bounds=self.bounds)
+            slopes = trap["E1_V_m2"] + 2*trap["E2_V_m3"]*np.array(self.bounds)
+            self.assertTrue(np.all(slopes > 0))
+            self.assertAlmostEqual(min(slopes), 1.)
+            values = rec.field(self.r, trap)[:, :, 2]
+            self.assertTrue(np.all(values[9:].diagonal() > values[0]))
 
     def test_bonds_and_rotation(self):
         b = np.eye(8, 7, -1) + 2*np.eye(8, 7, -2)
