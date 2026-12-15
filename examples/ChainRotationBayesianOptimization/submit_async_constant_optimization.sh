@@ -15,10 +15,14 @@ fi
 slurm_script="$EXAMPLE_DIR/slurm_async_constant_optimization.sh"
 submit_args=("$slurm_script")
 if (( $# > 2 )); then
-  echo "Usage: $0 [--reuse-previous|--profile [previous_result_directory]]" >&2
+  echo "Usage: $0 [--reuse-previous|--profile|--profile-1ev [previous_result_directory]]" >&2
   exit 2
 fi
 case "${1:-}" in
+  --profile-1ev)
+    source_dir="${2:-$EXAMPLE_DIR/results_async_profile_2p17_T2_n1e13}"
+    submit_args=(--job-name=od-chain-1ev "$slurm_script" --profile-1ev "$source_dir")
+    ;;
   --profile)
     source_dir="${2:-$EXAMPLE_DIR/results_async_constant_substeps_2p17_signed_radial}"
     submit_args=(--job-name=od-chain-profile "$slurm_script" --profile "$source_dir")
@@ -32,7 +36,7 @@ case "${1:-}" in
     ;;
   "") ;;
   *)
-    echo "Usage: $0 [--reuse-previous|--profile [previous_result_directory]]" >&2
+    echo "Usage: $0 [--reuse-previous|--profile|--profile-1ev [previous_result_directory]]" >&2
     exit 2
     ;;
 esac

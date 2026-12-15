@@ -150,6 +150,12 @@ class OptimizationConfig:
     substep_orbit_forces: bool = False
     project_normal_xy: bool = False
     normalized_profile_objective: bool = False
+    count_imported_in_budget: bool = True
+
+    def evaluation_limit(self, imported_count: int) -> int:
+        if self.count_imported_in_budget:
+            return self.max_evaluations
+        return self.max_evaluations + imported_count
 
     @property
     def dust_radius_m(self) -> float:
@@ -220,6 +226,8 @@ VERTICAL_CONFIG_FIELDS = {
 
 def config_payload(config: OptimizationConfig) -> dict[str, Any]:
     value = asdict(config)
+    if config.count_imported_in_budget:
+        value.pop("count_imported_in_budget")
     if not config.normalized_profile_objective:
         value.pop("normalized_profile_objective")
     if not config.project_normal_xy:

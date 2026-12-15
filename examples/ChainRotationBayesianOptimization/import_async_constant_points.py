@@ -60,6 +60,7 @@ def comparable_settings(settings):
         "runtime_multiplier",
         "shutdown_reserve_s",
         "max_evaluations",
+        "count_imported_in_budget",
         "minimum_evaluations_before_stopping",
         "gp_evaluations",
     }
@@ -157,9 +158,10 @@ def import_points(source, config_path, smoke=False):
             completed.append((directory, manifest))
         else:
             skipped.append(directory.name)
-    if not completed or len(completed) > config.max_evaluations:
+    limit = config.evaluation_limit(len(completed))
+    if not completed or len(completed) > limit:
         raise ValueError(
-            f"found {len(completed)} completed evaluations for a budget of {config.max_evaluations}"
+            f"found {len(completed)} completed evaluations for a budget of {limit}"
         )
     # The expanded box would produce an entirely new Sobol design. Seed the
     # GP directly when the imported observations suffice to fit it.
@@ -240,7 +242,7 @@ def import_points(source, config_path, smoke=False):
             print(f"Re-scored {case.name}: J_xy={record['objective']:.7g}", flush=True)
         next_index = max(indices) + 1
         for ordinal in range(len(design)):
-            if ordinal not in used_design and len(points) < config.max_evaluations:
+            if ordinal not in used_design and len(points) < limit:
                 points.append(
                     _new_point(raw, design, records, [], ordinal, next_index, target)
                 )
@@ -274,7 +276,7 @@ def import_points(source, config_path, smoke=False):
         staging.rename(target)
     print(
         f"Imported {len(indices)} completed points, skipped {len(skipped)} unfinished. "
-        f"Remaining budget: {config.max_evaluations - len(indices)}. Output: {target}"
+        f"Remaining budget: {limit - len(indices)}. Output: {target}"
     )
     return report
 

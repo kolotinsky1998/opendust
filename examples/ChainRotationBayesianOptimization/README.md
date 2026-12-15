@@ -335,6 +335,29 @@ and holding the experiment fixed. The GP receives the signed estimate
 sample variance of the resampled scores. The CSV and per-point JSON contain
 these values. Negative estimates near zero are retained.
 
+### Continue the profile search from 1 eV
+
+Once the previous job has stopped, use the same cluster environment in this
+directory:
+
+```bash
+export OPENDUST_PYTHON="$(command -v python)"
+./submit_async_constant_optimization.sh --profile-1ev
+```
+
+This snapshots the completed four-stage evaluations in
+`results_async_profile_2p17_T2_n1e13/`, including its imports from the two
+earlier runs. An optional second argument selects another source directory.
+The importer re-scores the saved force and charge histories, skips unfinished
+points and writes the imported indices to
+`results_async_profile_2p17_T1_n1e13/imported_points.json`.
+
+The GP uses the expanded 1–6 eV and 1e13–2e15 m^-3 bounds. The preset
+`async_profile_1ev_optimization_config.json` sets `count_imported_in_budget`
+to false, so the budget is **72 additional completed points**. With 102
+imports the target is 174. Resubmit the same command after a wall-time stop
+to keep the original snapshot and use the remaining budget.
+
 ## Outputs
 
 `results/evaluations/` holds per-point six-stage NPZ/JSON artifacts and force

@@ -152,6 +152,21 @@ def test_async_constant_configuration_is_two_dimensional_and_fixed_sticking():
     assert case.electron_sticking_probability == 1.0
 
 
+def test_one_ev_continuation_keeps_physics_and_adds_to_imported_budget():
+    old = simulation.load_config(EXAMPLE_DIR / "async_profile_optimization_config.json")
+    new = simulation.load_config(EXAMPLE_DIR / "async_profile_1ev_optimization_config.json")
+    assert new.temperature_bounds_eV == (1.0, 6.0)
+    assert new.density_bounds_m3 == old.density_bounds_m3
+    assert new.output_dir != old.output_dir
+    assert new.normalized_profile_objective and new.project_normal_xy
+    assert new.particle_count == old.particle_count == 2**17
+    assert new.substep_orbit_forces and new.inner_iterations == 4
+    assert new.evaluation_limit(102) == 174
+    assert new.evaluation_limit(144) == 216
+    assert old.evaluation_limit(102) == 144
+    assert "count_imported_in_budget" not in simulation.config_payload(old)
+
+
 def test_profile_objective_refits_gradient_and_retains_negative_bias_correction():
     preset = simulation.load_config(EXAMPLE_DIR / "async_profile_optimization_config.json")
     assert preset.normalized_profile_objective and preset.project_normal_xy

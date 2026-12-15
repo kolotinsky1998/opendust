@@ -20,8 +20,12 @@ export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export NUMEXPR_NUM_THREADS=1
 
-if [[ "${1:-}" == "--profile" ]]; then
-  CONFIG="$EXAMPLE_DIR/async_profile_optimization_config.json"
+if [[ "${1:-}" == "--profile" || "${1:-}" == "--profile-1ev" ]]; then
+  if [[ "$1" == "--profile-1ev" ]]; then
+    CONFIG="$EXAMPLE_DIR/async_profile_1ev_optimization_config.json"
+  else
+    CONFIG="$EXAMPLE_DIR/async_profile_optimization_config.json"
+  fi
   echo "Re-scoring completed points from $2"
   JAX_PLATFORMS=cpu "$PYTHON_EXECUTABLE" -u "$EXAMPLE_DIR/import_async_constant_points.py" \
     --config "$CONFIG" --source "$2"

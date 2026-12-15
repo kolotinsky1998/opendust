@@ -351,7 +351,6 @@ def run_coordinator(args: argparse.Namespace) -> dict[str, Any]:
         acquisition_candidates=config.acquisition_candidates,
         acquisition_fantasies=config.acquisition_fantasies,
         sobol_initial_points=config.sobol_initial_points,
-        max_evaluations=config.max_evaluations,
     )
     output_dir = config.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -364,6 +363,10 @@ def run_coordinator(args: argparse.Namespace) -> dict[str, Any]:
             "use a new output directory or restore its matching configuration"
         )
     points = list(state.get("points", []))
+    # Count the initial snapshot only, so a restart cannot add another budget.
+    imported_count = sum(point.get("phase") == "imported" for point in points)
+    limit = config.evaluation_limit(imported_count)
+    raw["max_evaluations"] = limit
     for point in points:
         if point.get("status") == "running":
             point["status"] = "pending"
@@ -384,7 +387,8 @@ def run_coordinator(args: argparse.Namespace) -> dict[str, Any]:
         output_dir,
         "async_optimizer_started",
         workers=3,
-        maximum_evaluations=config.max_evaluations,
+        maximum_evaluations=limit,
+        imported_evaluations=imported_count,
         sobol_initial_points=len(design),
         dimensions=["electron_temperature_eV", "log10_reference_density_m3"],
         temperature_bounds_eV=config.temperature_bounds_eV,
@@ -405,7 +409,7 @@ def run_coordinator(args: argparse.Namespace) -> dict[str, Any]:
     while True:
         records = records_for(config)
         completed = len(records)
-        if completed >= config.max_evaluations and not active:
+        if completed >= limit and not active:
             break
         completed_durations = [
             float(point["duration_s"])
@@ -429,7 +433,7 @@ def run_coordinator(args: argparse.Namespace) -> dict[str, Any]:
 
         free_slots = [slot for slot in range(3) if slot not in active]
         for slot in free_slots:
-            if guard_active or completed + len(active) >= config.max_evaluations:
+            if guard_active or completed + len(active) >= limit:
                 break
             queued = next(
                 (point for point in points if point.get("status") == "pending"), None
@@ -513,7 +517,7 @@ def run_coordinator(args: argparse.Namespace) -> dict[str, Any]:
 
     records = records_for(config)
     final = {
-        "status": "complete" if len(records) >= config.max_evaluations else "stopped",
+        "status": "complete" if len(records) >= limit else "stopped",
         "stop_reason": stop_reason,
         "optimization_fingerprint": fingerprint,
         "completed_evaluations": len(records),
