@@ -1,0 +1,168 @@
+"""User-invoked Slurm submission. Pilot never starts follow-up calculations."""
+import argparse
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+from common import HERE, complete, geometry, pilot, save
+
+
+def accounting(job_id, count):
+    """Return actual charged seconds or None while Slurm has not settled."""
+    cmd = ["sacct", "-X", "-j", job_id, "-n", "-P", "--format=JobID,ElapsedRaw,State"]
+    entries = {}
+    if not shutil.which("sacct"):
+        return None
+    for line in subprocess.check_output(cmd, text=True).splitlines():
+        fields = line.split("|")
+        if len(fields) < 3 or not fields[0].startswith(job_id + "_"):
+            continue
+        name, sec, state = fields[:3]
+        if not state.strip() or state.split()[0] not in {
+            "COMPLETED",
+            "TIMEOUT",
+            "FAILED",
+            "CANCELLED",
+            "OUT_OF_MEMORY",
+            "NODE_FAIL",
+            "PREEMPTED",
+            "BOOT_FAIL",
+            "DEADLINE",
+        }:
+            continue
+        if sec.isdigit() and name.split("_")[-1].isdigit():
+            entries[name] = int(sec)
+    return sum(entries.values()) if len(entries) == count else None
+
+
+def status(root):
+    total = 0
+    for f in sorted((root / "batches").glob("*.json")):
+        batch = json.loads(f.read_text())
+        if not batch.get("id"):
+            raise SystemExit(f"Unconfirmed submission: check squeue and {f} before retrying.")
+        if batch.get("elapsed") is None:
+            elapsed = accounting(batch["id"], batch["count"])
+            if elapsed is None:
+                raise SystemExit(f"Array {batch['id']} not settled in sacct. Retry later.")
+            batch["elapsed"] = elapsed
+            save(f, batch)
+        if batch["phase"] == "refine":
+            total += batch["elapsed"]
+    return total
+
+
+def submit(root, jobs, args):
+    for job in jobs:
+        geometry(job)
+    batch_id = str(time.time_ns())
+    manifest = root / "manifests" / (batch_id + ".json")
+    record = root / "batches" / manifest.name
+    array = f"0-{len(jobs)-1}%{min(args.parallel,len(jobs))}"
+    params = [
+        "sbatch",
+        "--parsable",
+        f"--array={array}",
+        f"--time={args.minutes}",
+        f"--output={root}/logs/%A_%a.out",
+        f"--error={root}/logs/%A_%a.err",
+        "slurm_case.sh",
+        str(root),
+        str(manifest),
+    ]
+    print(f"{args.phase}: {len(jobs)} tasks, one GPU each, array {array}", flush=True)
+    if args.dry_run:
+        print(" ".join(params))
+        print(json.dumps(jobs, indent=2))
+        return
+    save(manifest, jobs)
+    batch = dict(phase=args.phase, count=len(jobs), reserved_s=args.minutes * 60 * len(jobs))
+    save(record, batch)
+    env = dict(os.environ, OPENDUST_PYTHON=sys.executable)
+    proc = subprocess.run(params, cwd=HERE, env=env, capture_output=True, text=True)
+    if proc.returncode:
+        print(proc.stderr, file=sys.stderr)
+        record.rename(record.with_suffix(".rejected"))
+        raise SystemExit(proc.returncode)
+    job_id = proc.stdout.strip().split(";")[0]
+    if not job_id.isdigit():
+        raise SystemExit(f"Unrecognised sbatch response {proc.stdout!r}. Check squeue.")
+    save(record, dict(batch, id=job_id))
+    print(f"array={job_id}, logs={root}/logs, manifest={manifest}", flush=True)
+    return job_id
+
+
+def main(args):
+    root = args.root.resolve()
+    if root.name == "smoke_only":
+        raise SystemExit("Choose a separate production root.")
+    if args.minutes < 1 or args.parallel < 1 or args.batch < 1:
+        raise SystemExit("Positive minutes, parallelism and batch size required")
+    if args.phase == "refine" and (
+        not args.gpu_hours or not math.isfinite(args.gpu_hours) or args.gpu_hours <= 0
+    ):
+        raise SystemExit("Set --gpu-hours to the total post-pilot budget")
+    if not args.dry_run:
+        for exe in ("sbatch",) if args.phase == "pilot" else ("sbatch", "sacct"):
+            if not shutil.which(exe):
+                raise SystemExit(f"{exe} unavailable. Use --dry-run for offline inspection.")
+        (root / "logs").mkdir(exist_ok=True, parents=True)
+        lock = (root / "controller.lock").open("a")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if args.phase == "pilot":
+        jobs = [j for j in pilot() if not complete(root, j)]
+        if not jobs:
+            print("All six pilot outputs already available.")
+            return
+        if not args.dry_run:
+            status(root)
+        submit(root, jobs, args)
+        return
+    if not all(complete(root, j) for j in pilot()):
+        raise SystemExit("Pilot incomplete. Run submit_pilot.sh to fill missing tasks.")
+    from analyse import report
+    from refine import propose
+
+    while True:
+        spent = status(root)
+        slots = int((args.gpu_hours * 3600 - spent) // (60 * args.minutes))
+        print(f"Spent after pilot: {spent/3600:.3f} GPU h. Remaining reserved slots: {slots}")
+        rows = report(root)
+        if slots < 1:
+            print("Budget cannot reserve another full task. Unverified regions remain unresolved.")
+            return
+        jobs, note = propose(root, rows, commit=not args.dry_run)
+        print(note, flush=True)
+        if not jobs:
+            return
+        jobs = jobs[: min(slots, args.batch)]
+        job_id = submit(root, jobs, args)
+        if args.dry_run or args.one_batch:
+            return
+        while True:
+            time.sleep(45)
+            if accounting(job_id, len(jobs)) is not None:
+                break
+        if not all(complete(root, j) for j in jobs):
+            raise SystemExit("Incomplete tasks. Inspect logs before resuming the same campaign.")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("phase", choices=["pilot", "refine"])
+    p.add_argument("--root", type=Path, default=HERE / "results")
+    p.add_argument("--gpu-hours", type=float)
+    p.add_argument(
+        "--minutes", type=int, default=120, help="wall limit per job, used for reservations"
+    )
+    p.add_argument("--parallel", type=int, default=6)
+    p.add_argument("--batch", type=int, default=12)
+    p.add_argument("--one-batch", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    main(p.parse_args())
