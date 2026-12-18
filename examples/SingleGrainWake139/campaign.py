@@ -11,6 +11,7 @@ import sys
 import time
 
 from common import HERE, complete, geometry, pilot, save
+import controller
 
 
 def accounting(job_id, count):
@@ -41,7 +42,7 @@ def accounting(job_id, count):
     return sum(entries.values()) if len(entries) == count else None
 
 
-def status(root):
+def status(root, *, wait=False):
     total = 0
     for f in sorted((root / "batches").glob("*.json")):
         batch = json.loads(f.read_text())
@@ -49,6 +50,13 @@ def status(root):
             raise SystemExit(f"Unconfirmed submission: check squeue and {f} before retrying.")
         if batch.get("elapsed") is None:
             elapsed = accounting(batch["id"], batch["count"])
+            if wait:
+                for delay in (5, 10, 15, 30, 60, 60, 60, 60):
+                    if elapsed is not None:
+                        break
+                    print(f"Waiting {delay}s for sacct on array {batch['id']}", flush=True)
+                    time.sleep(delay)
+                    elapsed = accounting(batch["id"], batch["count"])
             if elapsed is None:
                 raise SystemExit(f"Array {batch['id']} not settled in sacct. Retry later.")
             batch["elapsed"] = elapsed
@@ -84,7 +92,11 @@ def submit(root, jobs, args):
     save(manifest, jobs)
     batch = dict(phase=args.phase, count=len(jobs), reserved_s=args.minutes * 60 * len(jobs))
     save(record, batch)
-    env = dict(os.environ, OPENDUST_PYTHON=sys.executable)
+    env = (
+        controller.submission_env()
+        if getattr(args, "controller_step", False)
+        else dict(os.environ, OPENDUST_PYTHON=sys.executable)
+    )
     proc = subprocess.run(params, cwd=HERE, env=env, capture_output=True, text=True)
     if proc.returncode:
         print(proc.stderr, file=sys.stderr)
@@ -100,6 +112,15 @@ def submit(root, jobs, args):
 
 def main(args):
     target = args.phase == "target"
+    start = getattr(args, "submit_controller", False)
+    worker = getattr(args, "controller_step", False)
+    after = getattr(args, "after_array", None)
+    if (start or worker) and (not target or args.one_batch):
+        raise SystemExit("The Slurm controller requires target mode without --one-batch.")
+    if after and not worker:
+        raise SystemExit("--after-array is internal to the Slurm controller.")
+    if worker and (args.dry_run or not os.environ.get("SLURM_JOB_ID")):
+        raise SystemExit("Use submit_controller.sh to start a Slurm controller.")
     root = (args.root or HERE / ("target_results" if target else "results")).resolve()
     if not target and (root / "target.json").exists():
         raise SystemExit("Use target for this production root.")
@@ -111,13 +132,30 @@ def main(args):
         not args.gpu_hours or not math.isfinite(args.gpu_hours) or args.gpu_hours <= 0
     ):
         raise SystemExit("Set --gpu-hours to a positive total budget for this campaign")
+    if start and args.dry_run:
+        controller.enqueue(root, args)
+        return
     if not args.dry_run:
         for exe in ("sbatch",) if args.phase == "pilot" else ("sbatch", "sacct"):
             if not shutil.which(exe):
                 raise SystemExit(f"{exe} unavailable. Use --dry-run for offline inspection.")
         (root / "logs").mkdir(exist_ok=True, parents=True)
         lock = (root / "controller.lock").open("a")
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            # The initial CPU job may start before its submitter saves the receipt.
+            fcntl.flock(lock, fcntl.LOCK_EX if worker else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(
+                "A controller already holds this campaign lock. Check the old process first."
+            )
+        controller.guard(root, worker)
+    if start:
+        controller.enqueue(root, args, controller.active_array(root))
+        return
+    if worker:
+        status(root, wait=True)
+        if after:
+            controller.check_outputs(root, after)
     if args.phase == "pilot":
         jobs = [j for j in pilot() if not complete(root, j)]
         if not jobs:
@@ -157,6 +195,9 @@ def main(args):
             return
         jobs = jobs[: min(slots, args.batch)]
         job_id = submit(root, jobs, args)
+        if worker:
+            controller.enqueue(root, args, job_id)
+            return
         if args.dry_run or args.one_batch or (target and not args.auto):
             return
         print("Waiting for Slurm accounting. Ctrl+C stops this controller only.", flush=True)
@@ -183,6 +224,12 @@ if __name__ == "__main__":
         action="store_true",
         help="continue target arrays automatically until budget exhausted",
     )
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--submit-controller", action="store_true", help="submit a chain of CPU planning jobs"
+    )
+    mode.add_argument("--controller-step", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--after-array", help=argparse.SUPPRESS)
     p.add_argument("--gpu-hours", type=float)
     p.add_argument(
         "--minutes", type=int, default=120, help="wall limit per job, used for reservations"
