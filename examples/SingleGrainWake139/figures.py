@@ -132,6 +132,11 @@ def raw_figures(root, rows, fields):
             ax.invert_yaxis()
         emit(root, fig, "pair_measurements")
         if free:
+            from target import config
+
+            frozen = config(root)
+            if frozen:
+                q = frozen["q_e"]
             fig, axes = plt.subplots(1, 2, figsize=(8, 3.4), layout="constrained")
             for ax, vert in zip(axes, (True, False)):
                 axis = "z_m" if vert else "rho_m"

@@ -146,16 +146,35 @@ def simulate(job, folder, smoke):
     )
     preparation = od.SimulationConfigSI(steps=0, dt_s=REF["dt_s"], seed=prep_seed, **cfg)
     print("preparing", job, jax.devices(), flush=True)
-    background = od.prepare_presheath_background(
-        plasma,
-        preparation,
-        od.PresheathEquilibrationConfig(
-            output_prefix=folder / "presheath",
-            source_block_size=min(4096, count),
-            **background_config
-        ),
-        collision_model=collision,
-    )
+    shared = job.get("target_background")
+    if shared and job["scale"] == 1:
+        from target import config, sha
+        from opendust_jax.presheath import load_presheath_background
+
+        base = folder.parents[1]
+        path = base / "shared_background.npz"
+        cfg_target = config(base)
+        if (
+            smoke
+            or cfg_target["background"] != shared
+            or sha(path) != cfg_target["background_sha256"]
+        ):
+            raise ValueError("inconsistent shared background")
+        background = load_presheath_background(path)
+        if background.fingerprint != shared:
+            raise ValueError("wrong background fingerprint")
+        prep_seed = None
+    else:
+        background = od.prepare_presheath_background(
+            plasma,
+            preparation,
+            od.PresheathEquilibrationConfig(
+                output_prefix=folder / "presheath",
+                source_block_size=min(4096, count),
+                **background_config
+            ),
+            collision_model=collision,
+        )
     jax.block_until_ready(background.potential_V)
     prepared = time.monotonic()
     dust = [
@@ -181,7 +200,9 @@ def simulate(job, folder, smoke):
     maps = job["kind"] in ("control", "fixed")
     if maps:
         engine.setup_maps(burn, stride, smoke)
-    obs = SubstepOrbitForces() if dust else None
+    # Pair jobs measure charge only. The observer does not feed the dynamics.
+    charge_only = bool(shared and job["kind"] in ("pair", "solo"))
+    obs = SubstepOrbitForces() if dust and not charge_only else None
     print("production", steps, "steps,", engine.integration_segments, "segments", flush=True)
     out = engine.run(multirate_observer=obs)
     jax.block_until_ready(out.final_state.positions_m)
@@ -232,6 +253,7 @@ def simulate(job, folder, smoke):
         dust=[asdict(d) for d in dust],
         prep_seed=prep_seed,
         background=background.fingerprint,
+        charge_only=charge_only,
         collisions=engine.collision_substeps,
         charging=engine.charging_substeps,
         segments=engine.integration_segments,

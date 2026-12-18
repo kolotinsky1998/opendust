@@ -220,3 +220,93 @@ def test_wake_export(tmp_path):
     model = Model(tmp_path / "models")
     fit_figures(tmp_path, model, "wake", rows, fields, profiles)
     assert (tmp_path / "figures" / "wake_comparison.pdf").stat().st_size > 1000
+
+
+def test_target_manifest_and_resume(tmp_path):
+    from target import next_batch, bind, first_batch
+
+    cfg = dict(q_e=-4462.1, se_e=14.0, background="example")
+    jobs, _ = next_batch(tmp_path, [], cfg)
+    assert len(jobs) == 12 and len({j["seed"] for j in jobs}) == 12
+    assert sum(j["kind"] == "pair" for j in jobs) == 5
+    assert sum(j["kind"] == "fixed" for j in jobs) == 4
+    for j in jobs:
+        assert bind(j, cfg) == j
+        if j["kind"] == "pair":
+            assert geometry(j)[-1][0][1] == cfg["q_e"]
+    pending, _ = next_batch(tmp_path, jobs[:6], cfg)
+    assert pending == jobs[6:]
+    all_rows = [dict(j, smoke=False, Q_e_mean=-4470.0, Q_e_se=30.0) for j in jobs]
+    followup, note = next_batch(tmp_path, all_rows, cfg)
+    assert {j["role"] for j in followup} == {"volume", "dt", "position"}
+    assert all(j["target_background"] == "example" for j in followup)
+
+
+def test_frozen_charge_draws(tmp_path):
+    from target import reference_samples, sha
+
+    samples = np.linspace(-4500, -4400, 4096)
+    file = tmp_path / "q0_boot.npy"
+    np.save(file, samples)
+    save(tmp_path / "target.json", dict(bootstrap_sha256=sha(file)))
+    np.testing.assert_allclose(reference_samples(tmp_path, []), samples)
+    np.save(file, samples + 1.0)
+    with pytest.raises(ValueError):
+        reference_samples(tmp_path, [])
+
+
+def test_charge_only_reduction(tmp_path):
+    from analyse import reduce_run
+
+    j = case("pair", q=-4462, z=0.00035)
+    charges = np.random.default_rng(37).normal(-4400, 120, (500, 2)) * E
+    np.savez(tmp_path / "raw.npz", charge_C=charges)
+    row, arrays = reduce_run(
+        tmp_path, dict(job=j, elapsed_s=3.0, burn=100, smoke=True, charge_only=True)
+    )
+    assert row["Q_e_mean"] == pytest.approx(charges[100:, 1].mean() / E)
+    assert "F_fN_mean" not in row
+
+
+def test_target_reserves_one_batch(tmp_path, monkeypatch):
+    import campaign
+    import target
+    from types import SimpleNamespace
+
+    sent = []
+    args = SimpleNamespace(
+        root=tmp_path,
+        source=tmp_path / "source",
+        phase="target",
+        dry_run=False,
+        auto=False,
+        one_batch=False,
+        minutes=60,
+        parallel=4,
+        gpu_hours=4.0,
+        batch=12,
+    )
+    monkeypatch.setattr(campaign.shutil, "which", lambda _: True)
+    monkeypatch.setattr(
+        target,
+        "initialize",
+        lambda *a, **k: dict(
+            q_e=-4462.0, se_e=14.0, background="example", sources=[1, 2], averaged_snapshots=20
+        ),
+    )
+    monkeypatch.setattr(campaign, "submit", lambda root, jobs, args: sent.append(jobs))
+    campaign.main(args)
+    assert len(sent) == 1 and len(sent[0]) == 4
+
+
+def test_target_error_control():
+    from target import charge_levels
+
+    levels = np.linspace(-4650, -3925, 4)
+    rows = [
+        dict(q_e=q, wake_mV_mean=q / 50, wake_mV_se=0.2, side_mV_mean=0.0, side_mV_se=0.2)
+        for q in levels
+    ]
+    jobs, _ = charge_levels(rows)
+    assert len(jobs) == 3
+    assert sorted(j["q_e"] for j in jobs) == pytest.approx((levels[:-1] + levels[1:]) / 2)

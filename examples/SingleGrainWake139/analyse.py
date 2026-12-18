@@ -67,12 +67,12 @@ def reduce_run(path, meta):
     start = row["burn"]
     with np.load(path / "raw.npz") as data:
         histories = {}
-        if job["kind"] != "control":
+        if job["kind"] != "control" and not meta.get("charge_only"):
             histories["F_fN"] = (
                 data["orbit_N"][start:, -1, 2].astype(float) + data["collection_N"][start:, -1, 2]
             ) * 1.0e15
-            if job["kind"] != "fixed":
-                histories["Q_e"] = data["charge_C"][start:, -1].astype(float) / E
+        if job["kind"] in ("free", "pair", "solo"):
+            histories["Q_e"] = data["charge_C"][start:, -1].astype(float) / E
         if "potential_V" in data:
             x, z = data["x_m"].astype(float), data["z_m"].astype(float)
             rho = x[len(x) // 2 :]
@@ -121,10 +121,20 @@ def reduce_run(path, meta):
 
 
 def records(root, smoke=False):
+    from target import config, bind
+
+    target = config(root)
     rows = []
     for file in sorted((root / "runs").glob("*/done.json")):
         meta = json.loads(file.read_text())
         job = meta["job"]
+        if target and (
+            job != bind(job, target)
+            or (job["scale"] == 1 and meta["background"] != target["background"])
+        ):
+            raise ValueError(f"foreign background or trajectory in {file}")
+        if not target and "target_background" in job:
+            raise ValueError("missing target.json")
         if meta["smoke"] != smoke or job["reference"] != digest(REF):
             raise ValueError(f"mixed configurations or test data: {file}")
         cache = file.parent / "stats.json"
@@ -242,12 +252,18 @@ def write_table(path, rows):
         writer.writerows(rows)
 
 
-def report(root, smoke=False):
+def report(root, smoke=False, write=True):
     rows = records(root, smoke)
+    if not write:
+        return rows
     target = root / "analysis"
     target.mkdir(exist_ok=True, parents=True)
     write_table(target / "runs.csv", rows)
-    missing = [j["id"] for j in pilot() if not any(r["id"] == j["id"] for r in rows)]
+    from target import config, first_batch
+
+    cfg = config(root)
+    initial = first_batch(cfg["q_e"]) if cfg else pilot()
+    missing = [j["id"] for j in initial if not any(r["id"] == j["id"] for r in rows)]
     result = dict(
         smoke=smoke,
         missing=missing,
@@ -266,12 +282,31 @@ def report(root, smoke=False):
             if len(free) > 1
             else None,
         )
-        if q and not smoke:
+        if q and not smoke and not cfg:
             result["estimated_extra_Q0_for_0p2_percent"] = max(
                 0, int(np.ceil(len(free) * (se / abs(q) / 0.002) ** 2)) - len(free)
             )
+    if cfg:
+        result.update(
+            fixed_reference_e=cfg["q_e"],
+            reference_SE_e=cfg["se_e"],
+            averaged_snapshots=cfg["averaged_snapshots"],
+            errors_conditional_on_background=True,
+        )
+    drag = []
     for m in maps(root, rows):
+        if cfg:
+            drag.append(
+                dict(
+                    q_e=m["q_e"],
+                    drag_fN=m["drag_fN"][0],
+                    conditional_SE_fN=m["drag_fN"][1],
+                    common_direct_bg_SE_fN=abs(m["q_e"]) * E * 1e15 * cfg["bg_center_SE_V_m"],
+                )
+            )
         np.savez_compressed(target / f"map_{m['q_e']:.8f}.npz", **m)
+    if drag:
+        write_table(target / "drag.csv", drag)
     write_table(target / "pairs.csv", [r for r in rows if r["kind"] == "pair"])
     save(target / "summary.json", result)
     print(json.dumps(result, indent=2))

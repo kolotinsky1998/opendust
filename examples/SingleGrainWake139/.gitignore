@@ -1,3 +1,4 @@
 results*/
 slurm-*.out
 *.log
+/target_results/

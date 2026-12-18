@@ -59,7 +59,7 @@ def next_fixed(rows, q0):
     return [], "Charge grid complete."
 
 
-def propose(root, rows, commit=False):
+def propose(root, rows, commit=False, target=None):
     seen = {r["id"] for r in rows}
 
     def missing(js):
@@ -74,7 +74,11 @@ def propose(root, rows, commit=False):
     if q >= 0 or not 0 < se < abs(q):
         return [], "Invalid free charge or uncertainty. Review pilot."
     ref_file = root / "analysis" / "reference.json"
-    if not ref_file.exists():
+    if target:
+        if abs(q - target["q_e"]) > 3 * math.hypot(se, target["se_e"]):
+            return [], "Shared-background charge differs significantly from the frozen Q0. Review."
+        q = target["q_e"]
+    elif not ref_file.exists():
         n = len(free)
         goal = max(3, math.ceil(n * (se / (REFERENCE_SE * abs(q))) ** 2))
         if goal > n:
@@ -116,7 +120,12 @@ def propose(root, rows, commit=False):
         [r["wake_mV_se"] for r in fixed]
     ):
         return [case("control", repeat=len(control))], "Control dominates map uncertainty."
-    jobs, msg = next_fixed(fixed, q)
+    if target:
+        from target import charge_levels
+
+        jobs, msg = charge_levels(fixed)
+    else:
+        jobs, msg = next_fixed(fixed, q)
     pairs = [r for r in rows if r["kind"] == "pair"]
     if any(r["q_e"] != q for r in pairs):
         raise ValueError("mixed fixed reference charges")
@@ -129,10 +138,22 @@ def propose(root, rows, commit=False):
     initial += [point(a, 0.35) for a in CHECK_ANGLES]
     if jobs or missing(initial):
         return jobs + missing(initial), msg + " Probe the wake and transverse directions."
+    if target:
+        # Obtain useful close and chain-scale sections before spending the
+        # remaining budget on high-precision tests of the far asymptote.
+        sections = [
+            point(a, d)
+            for d in (0.05, 0.075, 0.11, 0.20, 0.65, 1.0)
+            for a in (0.0, np.pi / 2, np.pi)
+        ]
+        if missing(sections):
+            return missing(sections), "Resolve near-grain, transverse and axial profiles."
     # Independent outer rings. Never certify on the fitted/tapered surface.
     cert = root / "analysis" / "boundary.json"
     if not cert.exists():
-        base = draws(root, free)
+        from target import reference_samples
+
+        base = reference_samples(root, free)
         state_file = root / "analysis" / "validation_state.json"
         state = (
             json.loads(state_file.read_text()) if state_file.exists() else dict(look=0, lower={})

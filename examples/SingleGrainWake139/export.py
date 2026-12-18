@@ -110,7 +110,9 @@ def build_pair(root, rows, nboot):
         return {"status": "insufficient spatial coverage"}
     coords = np.array(list(group))
     mu, sem = np.array([pool(s, "Q_e") for s in group.values()]).T
-    base = draws(root, free)
+    from target import reference_samples
+
+    base = reference_samples(root, free)
     table, W = fit_pair(*coords.T, (mu - q0) * E, sem * E)
     table.update(
         q0=q0 * E,
