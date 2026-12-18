@@ -132,3 +132,26 @@ def test_controller_next_round(tmp_path, queue, monkeypatch):
     manifest = json.loads(Path(queue[0][0][-1]).read_text())
     assert [j["kind"] for j in manifest] == ["fixed", "fixed"]
     assert "--dependency=afterany:101" in queue[1][0]
+
+
+def test_controller_memory_request_and_rejection(tmp_path, queue, monkeypatch):
+    script = (controller.HERE / "slurm_controller.sh").read_text()
+    assert "#SBATCH --mem" not in script
+    monkeypatch.setenv("SBATCH_MEM_PER_NODE", "8G")
+
+    def reject(cmd, **kwargs):
+        assert "SBATCH_MEM_PER_NODE" not in kwargs["env"]
+        assert not any(arg.startswith("--mem") for arg in cmd)
+        return SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="sbatch: error: Memory specification can not be satisfied\n"
+            "sbatch: error: Batch job submission failed: Requested node configuration is not available",
+        )
+
+    monkeypatch.setattr(controller.subprocess, "run", reject)
+    with pytest.raises(SystemExit, match="Initial controller rejected") as error:
+        campaign.main(options(tmp_path))
+    assert "Memory specification" in str(error.value)
+    assert not (tmp_path / "controller.json").exists()
+    assert not (tmp_path / "batches").exists()

@@ -110,10 +110,11 @@ def enqueue(root, args, after=None):
     proc = subprocess.run(cmd, cwd=HERE, env=submission_env(), capture_output=True, text=True)
     job = proc.stdout.strip().split(";")[0]
     if proc.returncode or not job.isdigit():
-        raise SystemExit(
-            f"Controller submission unconfirmed after array {after}. "
-            f"Check squeue before retrying. {proc.stderr} {proc.stdout}"
-        )
+        stage = f"Controller after array {after}" if after else "Initial controller"
+        detail = (proc.stderr + "\n" + proc.stdout).strip()
+        if proc.returncode and "Batch job submission failed" in detail and not job.isdigit():
+            raise SystemExit(f"{stage} rejected by sbatch.\n{detail}")
+        raise SystemExit(f"{stage} submission unconfirmed. Check squeue before retrying.\n{detail}")
     logfile = str(log).replace("%j", job)
     save(root / "controller.json", dict(id=job, after_array=after, log=logfile))
     print(f"controller={job} after_array={after or '-'} log={logfile}", flush=True)
