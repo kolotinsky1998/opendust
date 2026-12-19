@@ -97,11 +97,17 @@ def build_wake(root, rows, fields, nboot):
 def build_pair(root, rows, nboot):
     folder = root / "models"
     cert = root / "analysis" / "boundary.json"
-    if not cert.exists():
-        return {"status": "no confirmed far boundary"}
-    boundary = json.loads(cert.read_text())
+    confirmed = cert.exists()
+    domain = cert if confirmed else cert.with_name("interior_domain.json")
+    if not domain.exists():
+        return {"status": "no confirmed far boundary or provisional domain"}
+    boundary = json.loads(domain.read_text())
+    if boundary.get("boundary_confirmed", confirmed) != confirmed:
+        raise ValueError("inconsistent boundary status")
     q0 = boundary["q_e"]
     free = [r for r in rows if r["kind"] == "free" and r["role"] == "train"]
+    if any(r["q_e"] != q0 for r in rows if r["kind"] == "pair"):
+        raise ValueError("pair data and domain use different reference charges")
     group = group_by(
         [r for r in rows if r["kind"] == "pair" and r["role"] in ("train", "boundary")],
         ["rho_m", "z_m"],
@@ -119,6 +125,7 @@ def build_pair(root, rows, nboot):
         angles=boundary["angles_rad"],
         limits=boundary["inner_m"],
         width=boundary["taper_m"],
+        boundary_confirmed=confirmed,
         verified=False,
     )
     np.savez_compressed(folder / "pair.npz", **table)
@@ -149,9 +156,13 @@ def build_pair(root, rows, nboot):
     return dict(
         points=len(group),
         holdout=val,
-        validation_passed=bool(passed),
+        boundary_confirmed=confirmed,
+        holdout_passed=bool(passed),
+        validation_passed=confirmed and bool(passed),
         cv=float(table["cv"]),
-        status="review derivatives and geometric coverage",
+        status="review derivatives and geometric coverage"
+        if confirmed
+        else "interior preview only, 1% boundary unconfirmed, no extrapolation",
     )
 
 

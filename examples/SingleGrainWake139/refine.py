@@ -10,6 +10,7 @@ from analyse import pool, draws, simultaneous, write_table
 REFERENCE_SE = 0.002
 ANGLES = np.linspace(0, np.pi, 9)
 CHECK_ANGLES = ANGLES[::2]
+MAX_LOOKS = 5
 
 
 def polar(angle, mm):
@@ -150,6 +151,7 @@ def propose(root, rows, commit=False, target=None):
             return missing(sections), "Resolve near-grain, transverse and axial profiles."
     # Independent outer rings. Never certify on the fitted/tapered surface.
     cert = root / "analysis" / "boundary.json"
+    provisional = False
     if not cert.exists():
         from target import reference_samples
 
@@ -211,11 +213,13 @@ def propose(root, rows, commit=False, target=None):
         ]
         # Do not spend a new look on a partial batch or duplicate data.
         pending = [job for job in state.get("pending", []) if job["id"] not in seen]
-        if pending:
+        # Older controllers saved a hypothetical sixth batch at the last look.
+        # Recompute the same test on identical data, without spending more alpha.
+        if pending and state["look"] < MAX_LOOKS:
             return pending, "Complete this look before retesting the boundary."
         ids = sorted(r["id"] for s in sample_sets for r in s)
         look = state["look"] + int(ids != state.get("ids"))
-        if look > 5:
+        if look > MAX_LOOKS:
             return [], "Boundary still uncertain after five looks. Review Q0 and interval widths."
         intervals = simultaneous(base, [draws(root, s) for s in sample_sets], look)
         state.update(look=look, ids=ids)
@@ -235,12 +239,15 @@ def propose(root, rows, commit=False, target=None):
         further = []
         for i, (a, d) in enumerate(accepted):
             if any(t["status"] == "outside" for t in tests[2 * i : 2 * i + 2]):
-                state["lower"][str(i)] = d + 0.30
+                if look < MAX_LOOKS:
+                    state["lower"][str(i)] = d + 0.30
                 further.extend(point(a, d + k, role="boundary") for k in (0.30, 0.45))
-        state["pending"] = [] if further else needs
+        state["pending"] = [] if further or look >= MAX_LOOKS else needs
         if commit:
             save(state_file, state)
         if further:
+            if look >= MAX_LOOKS:
+                return [], "Boundary rejected at the last look. Review before extending."
             try:
                 for j in further:
                     geometry(j)
@@ -248,13 +255,16 @@ def propose(root, rows, commit=False, target=None):
                 return [], "Boundary exceeds cylinder clearance. Review and enlarge geometry."
             return missing(further), "Extend the independently rejected directions."
         if needs:
-            if look >= 5:
+            if look < MAX_LOOKS:
+                return needs, "Resolve uncertain boundary points; never assume a zero residual."
+            if not target:
                 return [], "Five inconclusive looks: retain uncertainty and review precision."
-            return needs, "Resolve uncertain boundary points; never assume a zero residual."
+            provisional = True
         if commit:
             save(
-                cert,
+                cert if not provisional else cert.with_name("interior_domain.json"),
                 dict(
+                    boundary_confirmed=not provisional,
                     q_e=q,
                     angles_rad=[float(a) for a, d in accepted],
                     inner_m=[d / 1000 for a, d in accepted],
@@ -265,6 +275,7 @@ def propose(root, rows, commit=False, target=None):
     else:
         saved = json.loads(cert.read_text())
         accepted = list(zip(saved["angles_rad"], np.array(saved["inner_m"]) * 1000))
+    note = "Unconfirmed 1% boundary. Interior only. " if provisional else ""
     # Several one-sided rings constrain curvature near the exclusion disk.
     def limit(a):
         return np.interp(a, *zip(*accepted))
@@ -276,7 +287,7 @@ def propose(root, rows, commit=False, target=None):
         if d < limit(a)
     ]
     if missing(grid):
-        return missing(grid), "Sample the interior, including one-sided rings at 50 um."
+        return missing(grid), note + "Sample the interior, including one-sided rings at 50 um."
     train = [r for r in pairs if r["role"] == "train"]
     groups = group_by(train, ["rho_m", "z_m"])
     additions = []
@@ -290,7 +301,7 @@ def propose(root, rows, commit=False, target=None):
             if v - u > 20e-6 and contrast(s, h, "Q_e") >= 4:
                 additions.append(point(a, 500 * (u + v)))
     if missing(additions):
-        return missing(additions), "Add midpoints in strongly resolved charge gradients."
+        return missing(additions), note + "Add midpoints in strongly resolved charge gradients."
     holdout = [
         point(a, d, "test") for a in (ANGLES[1:] + ANGLES[:-1]) / 2 for d in (0.0625, 0.29, 0.88)
     ]
@@ -301,7 +312,12 @@ def propose(root, rows, commit=False, target=None):
             for i in (1, len(levels) - 3)
         ]
     if missing(holdout):
-        return missing(holdout), "Independent spatial and charge-level checks."
+        return missing(holdout), note + "Independent spatial and charge-level checks."
+    if provisional:
+        return (
+            [],
+            "Interior sampling complete. The 1% boundary remains unconfirmed. No extrapolation.",
+        )
     return (
         [],
         "Sampling complete. Review held-out errors and derivatives before using the models. " + msg,

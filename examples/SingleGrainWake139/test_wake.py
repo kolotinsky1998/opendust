@@ -87,12 +87,21 @@ def test_wake_derivatives(tmp_path):
         np.testing.assert_allclose(H[0], (plus[1] - minus[1]) / (2 * h), rtol=1e-4)
 
 
-def test_synthetic_campaign(tmp_path):
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_synthetic_campaign(tmp_path, monkeypatch, uncertain):
     """Use analytic fixture statistics, never send tasks."""
     (tmp_path / "analysis").mkdir()
     (tmp_path / "models").mkdir()
     rows = []
     jobs = pilot()
+    target = None
+    if uncertain:
+        target = {"q_e": -4300.0, "se_e": 14.0}
+        monkeypatch.setattr("target.charge_levels", lambda fixed: next_fixed(fixed, -4300))
+        monkeypatch.setattr(
+            "refine.simultaneous",
+            lambda base, values, look: [(-0.02, 0.02, "uncertain")] * len(values),
+        )
     for k in range(25):
         for j in jobs:
             path = tmp_path / "runs" / j["id"]
@@ -118,10 +127,23 @@ def test_synthetic_campaign(tmp_path):
                 path / "stats.npz", Q_e_boot=np.random.default_rng(j["seed"]).normal(q, 5.0, 4096)
             )
             rows.append(r)
-        jobs, reason = propose(tmp_path, rows, commit=True)
+        jobs, reason = propose(tmp_path, rows, commit=True, target=target)
+        if uncertain and (tmp_path / "analysis/interior_domain.json").exists():
+            assert not (tmp_path / "analysis/boundary.json").exists()
+            assert all(j["role"] != "confirm" for j in jobs)
+            state_file = tmp_path / "analysis/validation_state.json"
+            state = json.loads(state_file.read_text())
+            assert state["look"] == 5 and not state["pending"]
+            if rows[-1]["role"] == "confirm":
+                # Resume the old controller's last checkpoint with stale repeat requests.
+                state["pending"] = [case("pair", 5, -4300, 0, 0.003, "confirm")]
+                save(state_file, state)
+                assert propose(tmp_path, rows, target=target)[0] == jobs
+                assert json.loads(state_file.read_text()) == state
+                assert propose(tmp_path, rows, commit=True, target=target)[0] == jobs
         if not jobs:
             break
-    assert "Sampling complete" in reason, reason
+    assert "sampling complete" in reason.lower(), reason
     assert len(rows) < 400
     data = build_pair(tmp_path, rows, 16)
     assert data["points"] >= 65
@@ -132,6 +154,15 @@ def test_synthetic_campaign(tmp_path):
 
     with pytest.raises(ValueError):
         sample(1.0e-6, 0.0)
+    if uncertain:
+        assert not data["validation_passed"] and not data["boundary_confirmed"]
+        assert len(data["holdout"]) == 24
+        assert np.isfinite(sample(0.0, 0.00035)[0])
+        for value in sample(0.0, 0.006):
+            assert np.isnan(value).all()
+        with pytest.raises(ValueError, match="provisional"):
+            model.evaluate(0.0, 0.00035)
+        return
     assert sample(0.0, 0.006)[0] / E == pytest.approx(-4300)
     assert sample(0.0, 0.006)[2].max() == 0
     for x, z in [(0.00018, 0.00039), (0.00148, -0.00052)]:

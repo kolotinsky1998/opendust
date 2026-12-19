@@ -202,12 +202,13 @@ def fit_figures(root, model, name, rows, fields, profiles):
     fig, axes = plt.subplots(1, 3, figsize=(10, 4), layout="constrained")
     offset = d["q0"] / E if pair else 0.0
     panel(fig, axes[1], x, z, values - offset, unit)
-    axes[1].set_title("Spline")
+    provisional = pair and not bool(d.get("boundary_confirmed", True))
+    axes[1].set_title("Interior preview" if provisional else "Spline")
     for ax, y, label in [
         (axes[0], obs - offset, "Measured change"),
         (axes[2], obs - pred, "Measurement − fit"),
     ]:
-        lim = max(np.percentile(abs(y), 99), 1.0e-12)
+        lim = max(np.nanpercentile(abs(y), 99), 1.0e-12)
         pl = ax.scatter(
             rx * 1e3,
             rz * 1e3,
@@ -225,7 +226,13 @@ def fit_figures(root, model, name, rows, fields, profiles):
         theta = np.linspace(0, np.pi, 301)
         from scipy.interpolate import CubicSpline
 
-        r_edge = CubicSpline(d["angles"], d["limits"], bc_type="clamped")(theta)
+        r_edge = (
+            np.interp(theta, d["angles"], d["limits"])
+            if provisional
+            else CubicSpline(d["angles"], d["limits"], bc_type="clamped")(theta)
+        )
+        if provisional:
+            fig.suptitle("Dashed line: sampling envelope only. The 1% criterion is unresolved.")
         for ax in axes:
             ax.plot(1e3 * r_edge * np.sin(theta), 1e3 * r_edge * np.cos(theta), "k--", lw=0.9)
     emit(root, fig, name + "_comparison")
@@ -263,7 +270,10 @@ def fit_figures(root, model, name, rows, fields, profiles):
             color=ORANGE,
             capsize=2,
         )
-        axes[0].set_title("Value and spatial derivatives · conditional 95% bands")
+        axes[0].set_title(
+            ("Interior preview · " if provisional else "")
+            + "Value and derivatives · conditional 95% bands"
+        )
         axes[-1].set_xlabel(
             ("Downstream position" if vertical else "Transverse distance") + " (mm)"
         )

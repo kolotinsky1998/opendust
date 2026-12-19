@@ -126,6 +126,11 @@ def cutoff(r, z, d, pair):
     if pair:
         radius = np.hypot(r, z)
         theta = np.arctan2(r, z)
+        if not bool(d.get("boundary_confirmed", True)):
+            # A sampling envelope, not a physical taper. Mask all derivatives too.
+            inside = radius <= np.interp(theta, d["angles"], d["limits"]) + 1e-12
+            inside &= (r <= d["kr"][-1]) & (z >= d["kz"][0]) & (z <= d["kz"][-1])
+            return (np.where(inside, 1.0, np.nan),) + (0.0,) * 5
         limit = CubicSpline(d["angles"], d["limits"], bc_type="clamped")
         h = d["width"]
         t = (radius - limit(theta)) / h
@@ -188,7 +193,7 @@ class Model:
             r, z, q = np.broadcast_arrays(r, z, np.asarray(q, float))
         radius = np.hypot(r, z)
         if np.any(r < 0) or np.any(
-            radius < (MIN_R if pair else REF["dust_diameter_m"] / 2) - 1e-14
+            radius < (MIN_R - 1e-12 if pair else REF["dust_diameter_m"] / 2 - 1e-14)
         ):
             raise ValueError("inside excluded region or negative rho")
         w, wr, wz, wrr, wrz, wzz = cutoff(r, z, d, pair)
